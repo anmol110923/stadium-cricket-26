@@ -42,7 +42,9 @@ const clamp01 = (t) => Math.max(0, Math.min(1, t));
 export class Humanoid {
   constructor({ shirt = '#1c4fa1', pants = '#1c4fa1', skin, helmet = false, pads = false, bat = false, gloves = false, umpire = false, capColor } = {}) {
     this.root = new THREE.Group();
-    const skinMat = mat(skin ?? SKINS[(Math.random() * SKINS.length) | 0]);
+    skin ??= SKINS[(Math.random() * SKINS.length) | 0];
+    this.opts = { shirt, pants, skin, helmet, pads, bat, gloves, umpire, capColor }; // lets another screen build the same figure
+    const skinMat = mat(skin);
     const shirtMat = mat(shirt);
     const pantsMat = mat(pants);
     const white = mat(0xf5f5f5);

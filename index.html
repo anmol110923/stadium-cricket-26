@@ -2,7 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#050b16" />
+  <meta name="description" content="3D cricket in your browser: Test, ODI, T20 and more, IPL 2026 and international squads, play offline or online with a friend." />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Cricket 26" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
   <title>Stadium Cricket 26</title>
   <link rel="stylesheet" href="/src/style.css" />
 </head>
@@ -24,8 +33,9 @@
       <div id="sb-part"></div>
     </div>
     <div id="topbtns">
+      <button id="btn-full" class="touch-only" title="Full screen">⛶</button>
       <button id="btn-auto">AUTOPLAY</button>
-      <button id="btn-menu">MENU (Esc)</button>
+      <button id="btn-menu"><span class="kb-only">MENU (Esc)</span><span class="touch-only">☰</span></button>
     </div>
     <div id="flash" class="flash"></div>
     <div id="timing"></div>
@@ -40,17 +50,27 @@
     <div id="commentary"></div>
     <div id="hint"></div>
     <div id="touch">
-      <div class="pad">
+      <div class="pad t-bat">
         <button data-dir="-1,1">↖</button><button data-dir="0,1">↑</button><button data-dir="1,1">↗</button>
         <button data-dir="-1,0">←</button><button data-dir="0,0">•</button><button data-dir="1,0">→</button>
         <button data-dir="-1,-1">↙</button><button data-dir="0,-1">↓</button><button data-dir="1,-1">↘</button>
       </div>
-      <div class="acts">
-        <button data-key="KeyJ">GROUND</button><button data-key="KeyK">LOFT</button>
+      <div class="acts t-bat">
+        <button data-key="KeyJ" class="pri">DRIVE</button><button data-key="KeyK" class="pri">LOFT</button>
         <button data-key="KeyL">DEFEND</button><button data-key="KeyH">LEAVE</button>
-        <button data-key="KeyR">RUN</button><button data-key="Space">BOWL</button>
+        <button data-key="KeyF" class="t-spin">CHARGE</button>
+        <button data-key="KeyR" class="t-run">RUN</button><button data-key="KeyX" class="t-run">BACK</button>
+      </div>
+      <div class="acts t-bowl">
+        <button data-key="KeyO">OVER/RTW</button><button data-key="KeyG">FIELD</button>
+        <button data-key="Space" class="pri big">BOWL</button>
+      </div>
+      <div class="acts t-watch">
+        <button data-key="KeyP">REPLAY</button>
       </div>
     </div>
+    <div id="rotate-tip">Turn your phone sideways for the best view</div>
+    <div id="net-status" class="hidden"></div>
   </div>
 
   <!-- Screens -->
@@ -62,10 +82,13 @@
         <button data-go="ipl">IPL 2026 Season</button>
         <button data-go="wc">World Cup</button>
         <button data-go="series">Bilateral Series (Test / ODI / T20)</button>
+        <button data-go="online" class="online-btn">Play Online · 2 Players</button>
         <button data-go="continue" id="btn-continue" class="hidden">Continue Tournament</button>
         <button data-go="controls">Controls</button>
         <button data-go="settings">Settings</button>
+        <button id="btn-install" class="hidden ghost">Install app</button>
       </div>
+      <p class="sub offline-note" id="offline-note"></p>
     </section>
 
     <section id="s-setup" class="screen hidden">
@@ -115,6 +138,50 @@
       <div id="break-card"></div>
     </section>
 
+    <section id="s-online" class="screen hidden scroll">
+      <h2>Play Online</h2>
+      <p class="sub">Two players on two devices: one creates a room, the other joins with the code. Works over Wi-Fi or mobile data.</p>
+      <p class="sub warn hidden" id="on-offline">You're offline. Online play needs an internet connection; everything else works offline.</p>
+      <div class="online-grid">
+        <div class="card">
+          <h3>Create a room</h3>
+          <div class="opts">
+            <label>Your team<select id="on-team-h"></select></label>
+            <label>Format<select id="on-format"></select></label>
+            <label id="on-lbl-overs" class="hidden">Overs<input id="on-overs" type="number" min="1" max="50" value="5" /></label>
+            <button id="on-create" class="act">Create room</button>
+          </div>
+          <div id="on-room" class="hidden">
+            <p class="sub">Room code</p>
+            <div class="code" id="on-code">-----</div>
+            <div class="row"><button id="on-share" class="ghost">Share invite</button><button id="on-copy" class="ghost">Copy link</button></div>
+            <p class="sub" id="on-status">Waiting for your opponent…</p>
+            <button id="on-start" class="act" disabled>Start match ▸</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Join a room</h3>
+          <div class="opts">
+            <label>Your team<select id="on-team-g"></select></label>
+            <label>Room code<input id="on-codein" maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="e.g. K7Q2M" /></label>
+            <button id="on-join" class="act">Join</button>
+            <p class="sub" id="on-jstatus"></p>
+          </div>
+        </div>
+      </div>
+      <div class="row"><button class="ghost" id="on-back">Back</button></div>
+    </section>
+
+    <section id="s-npause" class="screen hidden">
+      <h2 id="np-title">Paused</h2>
+      <div class="menu-list">
+        <button id="np-resume">Resume</button>
+        <button id="np-card">Scorecard</button>
+        <button id="np-quit" class="ghost">Leave match</button>
+      </div>
+      <div id="np-cardbox" class="scroll-card"></div>
+    </section>
+
     <section id="s-pause" class="screen hidden">
       <h2>Paused</h2>
       <div class="menu-list">
@@ -158,6 +225,11 @@
           <tr><td><kbd>Space</kbd> / click</td><td>Start the run-up, then <kbd>Space</kbd> again with the needle in the green for a perfect release (red at the end = no ball)</td></tr>
           <tr><td><kbd>O</kbd></td><td>Over / around the wicket</td></tr>
           <tr><td><kbd>G</kbd></td><td>Field setting: auto, attack, balanced, defend</td></tr>
+        </table></div>
+        <div><h3>Touch screens</h3><table>
+          <tr><td>Batting</td><td>Hold (or tap to lock) an arrow on the left pad for direction, then tap DRIVE, LOFT, DEFEND or LEAVE as the ball arrives. CHARGE appears against spin.</td></tr>
+          <tr><td>Bowling</td><td>Tap a delivery on the right, drag on the pitch to move the marker, tap BOWL to run in, then BOWL again with the needle in the green.</td></tr>
+          <tr><td>⛶ / ☰</td><td>Full screen / pause menu</td></tr>
         </table></div>
         <div><h3>General</h3><table>
           <tr><td><kbd>Z</kbd></td><td>Autoplay on/off: the AI plays for you</td></tr>

@@ -6,14 +6,18 @@ import { pickXI, simulateMatch, simulateInnings, aiTossChoice } from './game/sim
 import { createWorld } from './game/world.js';
 import { Game } from './game/play.js';
 import { Sound } from './game/audio.js';
-import { Hud, scorecardHTML, contrast } from './ui/hud.js';
+import { Hud, scorecardHTML, contrast, safeHTML, esc } from './ui/hud.js';
 import * as Tour from './game/tournament.js';
+import { NetHost } from './net/host.js';
+import { GuestView } from './net/guest.js';
+import { hostRoom, joinRoom, cleanCode } from './net/link.js';
 
 const $ = (id) => document.getElementById(id);
 const SETTINGS_KEY = 'sc26-settings';
 
+const coarse = matchMedia('(pointer: coarse)').matches;
 const settings = Object.assign(
-  { quality: 'high', difficulty: 'medium', manualRun: false, replays: true, pitchMarker: true, sound: true, playMode: 'both' },
+  { quality: coarse ? 'medium' : 'high', difficulty: 'medium', manualRun: false, replays: true, pitchMarker: true, sound: true, playMode: 'both' },
   JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'),
 );
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -27,6 +31,8 @@ let match = null;
 let tournament = null;
 let currentFixture = null;
 let backTarget = 'menu';
+let guest = null; // GuestView when this device joined someone else's online match
+let online = null; // { role: 'host' | 'guest', link, room, net, myTeam, oppTeam, format }
 
 // ------------------------------------------------------------------ world & loop
 function ensureWorld(night) {
@@ -49,6 +55,7 @@ function loop(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
   if (game) game.update(dt);
+  else if (guest) guest.update(dt);
   else if (world) {
     // slow orbit for the menus
     const t = now / 1000 * 0.06;
@@ -70,6 +77,7 @@ function show(id) {
 
 function goMenu() {
   if (game) { game.destroy(); game = null; }
+  endOnline();
   hud.hide();
   ensureWorld(false);
   $('btn-continue').classList.toggle('hidden', !Tour.load() || Tour.load().done);
@@ -85,6 +93,7 @@ document.addEventListener('click', (e) => {
   else if (go === 'controls') { backTarget = game ? 'pause' : 'menu'; show('controls'); }
   else if (go === 'settings') { backTarget = 'menu'; openSettings(); }
   else if (go === 'continue') { tournament = Tour.load(); showTournament(); }
+  else if (go === 'online') openOnline();
   else openSetup(go);
 });
 
@@ -254,12 +263,19 @@ function beginMatch(batFirst) {
   if (game) game.destroy();
   show(null);
   hud.show();
+  const net = online?.role === 'host' ? online.net : null;
+  if (net) {
+    net.connected = !online.link.closed;
+    net.remoteAuto = false;
+    online.link.send({ t: 'start', ball: match.format.ball, night, fmt: match.format.name, teams: [match.teams[0].name, match.teams[1].name] });
+  }
   game = new Game({
-    world, match, hud, sound, settings,
-    callbacks: { onInningsEnd, onPause: pause },
+    world, match, hud, sound, settings: net ? { ...settings, playMode: 'both', manualRun: settings.manualRun } : settings, net,
+    callbacks: { onInningsEnd, onPause: pause, onRemotePause: () => pause(true) },
   });
   hud.setAutoplay(game.autoplay);
   game.startInnings();
+  netStatus();
 }
 
 // ------------------------------------------------------------------ innings breaks & results
@@ -274,7 +290,7 @@ function onInningsEnd() {
     $('break-sub').textContent = sub;
     const btns = $('break-btns');
     btns.innerHTML = '';
-    const go = (choice) => { match.beginNext(choice); show(null); hud.show(); game.startInnings(); };
+    const go = (choice) => { match.beginNext(choice); show(null); hud.show(); online?.link.send({ t: 'screen', kind: 'none' }); game.startInnings(); };
     if (n?.followOnOption) {
       const decider = n.bat; // team that batted first decides
       if (decider === match.userSide && settings.playMode !== 'watch') {
@@ -287,13 +303,14 @@ function onInningsEnd() {
         $('b-next').onclick = () => go(enforce ? 'enforce' : 'bat');
       }
     } else {
-      btns.innerHTML = '<button id="b-next">Start next innings ▸</button><button id="b-simall" class="ghost">Simulate rest of match</button>';
+      btns.innerHTML = online ? '<button id="b-next">Start next innings ▸</button>' : '<button id="b-next">Start next innings ▸</button><button id="b-simall" class="ghost">Simulate rest of match</button>';
       $('b-next').onclick = () => go();
-      $('b-simall').onclick = () => { simRestOfMatch(); };
+      if (!online) $('b-simall').onclick = () => { simRestOfMatch(); };
     }
     $('break-card').innerHTML = scorecardHTML(match);
     hud.hide();
     show('break');
+    online?.link.send({ t: 'screen', kind: 'break', title: $('break-title').textContent, sub, card: scorecardHTML(match) });
   }, 1200);
 }
 
@@ -321,28 +338,41 @@ function showResult() {
     currentFixture = null;
     btns.innerHTML = '<button id="r-tour">Back to tournament ▸</button>';
     $('r-tour').onclick = showTournament;
+  } else if (online) {
+    btns.innerHTML = '<button id="r-again">Rematch ▸</button><button id="r-menu" class="ghost">Main menu</button>';
+    $('r-again').onclick = () => (online && !online.link.closed ? startOnlineMatch() : goMenu());
+    $('r-menu').onclick = goMenu;
   } else {
     btns.innerHTML = '<button id="r-again">Rematch</button><button id="r-menu" class="ghost">Main menu</button>';
     $('r-again').onclick = () => prepareMatch(match.teams[0].id, match.teams[1].id, match.format, Math.max(0, match.userSide));
     $('r-menu').onclick = goMenu;
   }
   $('break-card').innerHTML = scorecardHTML(match);
+  online?.link.send({ t: 'screen', kind: 'result', title: r.text, sub: $('break-sub').textContent, card: scorecardHTML(match) });
   ensureWorld(worldNight ?? false);
   show('break');
   if (r.winner === match.userSide) { sound.cheer(1, 4); }
 }
 
 // ------------------------------------------------------------------ pause
-function pause() {
+function pause(byOpponent = false) {
   if (!game) return;
   game.paused = true;
   $('p-declare').classList.toggle('hidden', !(match.format.innings === 2 && match.cur.bat === match.userSide));
+  for (const id of ['p-over', 'p-inn', 'p-match']) $(id).classList.toggle('hidden', !!online);
   $('pause-card').innerHTML = '';
   show('pause');
+  document.querySelector('#s-pause h2').textContent = byOpponent ? 'Paused by your opponent' : 'Paused';
+  online?.link.send({ t: 'paused', by: byOpponent ? 'you' : 'host', card: scorecardHTML(match) });
 }
-function resume() { show(null); if (game) game.paused = false; }
-$('btn-menu').addEventListener('click', pause);
-$('btn-auto').addEventListener('click', () => game && game.toggleAutoplay());
+function resume() {
+  show(null);
+  if (game) game.paused = false;
+  online?.link.send({ t: 'resumed' });
+}
+$('btn-menu').addEventListener('click', () => (guest ? guestPause() : pause()));
+$('btn-auto').addEventListener('click', () => (guest ? guest.sendKey('KeyZ', 'z') : game && game.toggleAutoplay()));
+$('btn-full').addEventListener('click', toggleFullscreen);
 $('p-resume').onclick = resume;
 $('p-card').onclick = () => { $('pause-card').innerHTML = scorecardHTML(match); };
 $('p-auto').onclick = () => { resume(); game.toggleAutoplay(); };
@@ -355,6 +385,7 @@ $('p-settings').onclick = () => { backTarget = 'pause'; openSettings(); };
 $('p-quit').onclick = () => { currentFixture = null; goMenu(); };
 window.addEventListener('keydown', (e) => {
   if (e.code === 'Escape' && !$('s-pause').classList.contains('hidden')) { e.stopImmediatePropagation(); resume(); }
+  if (e.code === 'Escape' && !$('s-npause').classList.contains('hidden')) { e.stopImmediatePropagation(); online?.link.send({ t: 'resume' }); }
 }, true);
 
 // ------------------------------------------------------------------ settings
@@ -432,28 +463,329 @@ function showTournament() {
 // ------------------------------------------------------------------ touch controls
 const touch = $('touch');
 let touchDir = null;
+// direction pad: hold an arrow while playing the shot, or tap it to lock that direction
+const setTouchDir = (d, btn) => {
+  touchDir = d;
+  touch.querySelectorAll('[data-dir]').forEach((o) => o.classList.toggle('on', o === btn && !!d));
+  if (game) game.touchDir = touchDir;
+  if (guest) guest.touchDir = touchDir;
+};
 touch.querySelectorAll('[data-dir]').forEach((b) => {
   const [x, y] = b.dataset.dir.split(',').map(Number);
-  b.addEventListener('pointerdown', () => {
-    touch.querySelectorAll('[data-dir]').forEach((o) => o.classList.remove('on'));
-    if (touchDir && touchDir.x === x && touchDir.y === y) { touchDir = null; } else { touchDir = { x, y }; b.classList.add('on'); }
-    if (game) game.touchDir = touchDir;
+  let downAt = 0; let wasLocked = false;
+  b.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    wasLocked = !!touchDir && touchDir.x === x && touchDir.y === y;
+    downAt = performance.now();
+    setTouchDir(x === 0 && y === 0 ? null : { x, y }, b);
   });
+  const up = () => {
+    if (!downAt) return;
+    const held = performance.now() - downAt > 300;
+    downAt = 0;
+    if (held || wasLocked) setTouchDir(null, null); // released after holding, or tapped again to unlock
+  };
+  b.addEventListener('pointerup', up);
+  b.addEventListener('pointercancel', up);
 });
 touch.querySelectorAll('[data-key]').forEach((b) => {
   b.addEventListener('pointerdown', (e) => {
     e.preventDefault();
+    sound.init(); sound.resume();
     const code = b.dataset.key;
     window.dispatchEvent(new KeyboardEvent('keydown', { code, key: code === 'Space' ? ' ' : code }));
     setTimeout(() => window.dispatchEvent(new KeyboardEvent('keyup', { code })), 80);
   });
 });
 
+// ------------------------------------------------------------------ online (2 players)
+const teamOptions = (sel) => ['international', 'ipl'].map((g) => `<optgroup label="${g === 'ipl' ? 'IPL 2026' : 'International'}">${TEAMS[g].map((t) => `<option value="${t.id}" ${t.id === sel ? 'selected' : ''}>${t.name}</option>`).join('')}</optgroup>`).join('');
+
+function openOnline(code = '') {
+  endOnline();
+  $('on-team-h').innerHTML = teamOptions(localStorage.getItem('sc26-team') || 'IND');
+  $('on-team-g').innerHTML = teamOptions(localStorage.getItem('sc26-team') || 'AUS');
+  $('on-format').innerHTML = Object.values(FORMATS).map((f) => `<option value="${f.id}">${f.name}</option>`).join('');
+  $('on-format').value = 'T20';
+  $('on-format').onchange = () => $('on-lbl-overs').classList.toggle('hidden', $('on-format').value !== 'CUSTOM');
+  $('on-lbl-overs').classList.add('hidden');
+  $('on-room').classList.add('hidden');
+  $('on-create').classList.remove('hidden');
+  $('on-create').disabled = false;
+  $('on-join').disabled = false;
+  $('on-jstatus').textContent = '';
+  $('on-codein').value = code;
+  $('on-offline').classList.toggle('hidden', navigator.onLine);
+  show('online');
+}
+
+function endOnline() {
+  if (guest) { guest.destroy(); guest = null; }
+  if (!online) return;
+  const o = online; online = null;
+  try { o.link?.close('left'); } catch { /* ignore */ }
+  try { o.room?.cancel(); } catch { /* ignore */ }
+  $('net-status').classList.add('hidden');
+}
+
+function netStatus() {
+  const el = $('net-status');
+  if (!online || (!game && !guest)) { el.classList.add('hidden'); return; }
+  const l = online.link;
+  el.classList.remove('hidden');
+  el.classList.toggle('bad', l.closed);
+  el.textContent = l.closed ? 'Opponent disconnected' : `Online · ${l.kind === 'p2p' ? 'direct' : 'relay'} · ${l.rtt || '…'} ms`;
+}
+setInterval(netStatus, 2000);
+
+$('on-back').onclick = goMenu;
+
+// ---- host
+$('on-create').onclick = async () => {
+  if (!navigator.onLine) { $('on-offline').classList.remove('hidden'); return; }
+  const myTeam = $('on-team-h').value;
+  localStorage.setItem('sc26-team', myTeam);
+  const format = makeFormat($('on-format').value, +$('on-overs').value);
+  $('on-create').disabled = true;
+  $('on-status').textContent = 'Creating room…';
+  try {
+    const o = { role: 'host', myTeam, format, link: null, net: null };
+    online = o;
+    o.room = await hostRoom({
+      onStatus: (t) => { if (online === o) $('on-status').textContent = t; },
+      onGuest: (link, info) => {
+        if (online !== o) { link.close(); return; }
+        let opp = teamById(String(info.team || ''));
+        if (!opp || opp.id === myTeam) opp = TEAMS.international.find((t) => t.id !== myTeam && t.id === 'AUS') || TEAMS.international.find((t) => t.id !== myTeam);
+        o.link = link; o.oppTeam = opp.id; o.net = new NetHost(link);
+        link.onmessage = (msg) => hostMessage(msg);
+        link.onclose = () => hostLostGuest();
+        link.send({ t: 'lobby', you: opp.name, host: teamById(myTeam).name, fmt: format.name, changed: opp.id !== info.team });
+        $('on-status').textContent = `${opp.name} joined (${link.kind === 'p2p' ? 'direct link' : 'relayed'}). Ready!`;
+        $('on-start').disabled = false;
+        sound.init(); sound.click();
+      },
+    });
+    if (online !== o) { o.room.cancel(); return; }
+    $('on-code').textContent = o.room.code;
+    $('on-create').classList.add('hidden');
+    $('on-room').classList.remove('hidden');
+    $('on-start').disabled = true;
+    $('on-status').textContent = 'Waiting for your opponent…';
+  } catch (e) {
+    online = null;
+    $('on-create').disabled = false;
+    $('on-status').textContent = '';
+    alert(e.message);
+  }
+};
+
+const inviteLink = () => `${location.origin}${location.pathname}?join=${online?.room?.code || ''}`;
+$('on-copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(inviteLink()); $('on-status').textContent = 'Invite link copied.'; } catch { prompt('Copy this link', inviteLink()); }
+};
+$('on-share').onclick = async () => {
+  const text = `Play cricket with me in Stadium Cricket 26. Room code ${online?.room?.code}`;
+  if (navigator.share) { try { await navigator.share({ title: 'Stadium Cricket 26', text, url: inviteLink() }); } catch { /* cancelled */ } } else $('on-copy').onclick();
+};
+$('on-start').onclick = () => startOnlineMatch();
+
+function hostMessage(msg) {
+  if (!online) return;
+  if (msg.t === 'tossChoice' && online.tossPending) { online.tossPending(!!msg.bat); return; }
+  if (msg.t === 'pause') { if (game && !game.paused) pause(true); return; }
+  if (msg.t === 'resume') { if (game && game.paused) resume(); return; }
+  if (game && online.net) online.net.handle(msg, game);
+}
+
+function hostLostGuest() {
+  if (!online) return;
+  if (online.net) online.net.connected = false;
+  if (game) {
+    game.handOver();
+    hud.flash('Opponent disconnected — the AI plays for them', 'warn', 3);
+    netStatus();
+  } else if (!$('s-online').classList.contains('hidden')) {
+    $('on-status').textContent = 'Your opponent left. Waiting for someone to join…';
+    $('on-start').disabled = true;
+  }
+}
+
+function startOnlineMatch() {
+  const o = online;
+  if (!o || !o.link || o.link.closed) return;
+  const A = teamById(o.myTeam); const B = teamById(o.oppTeam);
+  const format = o.format;
+  match = new Match({ teams: [A, B], xis: [pickXI(A, format), pickXI(B, format)], format, userSide: 0, superOver: true });
+  currentFixture = null; tournament = null;
+  show('toss');
+  const body = $('toss-body');
+  const hostWins = Math.random() < 0.5;
+  body.innerHTML = `<div class="coin spin">?</div><p>Tossing…</p>`;
+  o.link.send({ t: 'toss', phase: 'spin' });
+  setTimeout(() => {
+    if (online !== o) return;
+    body.querySelector('.coin').classList.remove('spin');
+    body.querySelector('.coin').textContent = hostWins ? 'WON' : 'LOST';
+    const choose = (bat) => { o.tossPending = null; o.link.send({ t: 'toss', phase: 'done', text: `${(hostWins ? A : B).name} chose to ${(hostWins ? bat : !bat) ? 'bat' : 'bowl'}` }); beginMatch(bat ? 0 : 1); };
+    if (hostWins) {
+      body.querySelector('p').textContent = 'You won the toss!';
+      body.insertAdjacentHTML('beforeend', '<div class="row"><button id="t-bat">Bat first</button><button id="t-bowl">Bowl first</button></div>');
+      $('t-bat').onclick = () => choose(true);
+      $('t-bowl').onclick = () => choose(false);
+      o.link.send({ t: 'toss', phase: 'lost', text: `${A.name} won the toss` });
+    } else {
+      body.querySelector('p').textContent = `${B.name} won the toss — waiting for their choice…`;
+      // the guest's answer: true = guest bats first
+      o.tossPending = (guestBats) => choose(!guestBats);
+      o.link.send({ t: 'toss', phase: 'won' });
+    }
+  }, 1100);
+}
+
+// ---- guest
+$('on-join').onclick = async () => {
+  const code = cleanCode($('on-codein').value);
+  if (code.length !== 5) { $('on-jstatus').textContent = 'Enter the 5-character room code.'; return; }
+  if (!navigator.onLine) { $('on-offline').classList.remove('hidden'); return; }
+  const team = $('on-team-g').value;
+  localStorage.setItem('sc26-team', team);
+  $('on-join').disabled = true;
+  $('on-jstatus').textContent = 'Connecting…';
+  const o = { role: 'guest', myTeam: team, link: null };
+  online = o;
+  try {
+    const link = await joinRoom(code, { team }, (t) => { if (online === o) $('on-jstatus').textContent = t; });
+    if (online !== o) { link.close(); return; }
+    o.link = link;
+    link.onmessage = (msg) => guestMessage(msg);
+    link.onclose = () => guestLost();
+    sound.init(); sound.click();
+  } catch (e) {
+    if (online === o) online = null;
+    $('on-join').disabled = false;
+    $('on-jstatus').textContent = e.message;
+  }
+};
+
+function guestMessage(msg) {
+  if (!online) return;
+  switch (msg.t) {
+    case 'lobby':
+      $('on-jstatus').textContent = `Connected (${online.link.kind === 'p2p' ? 'direct link' : 'relayed'}) — you are ${msg.you} v ${msg.host}, ${msg.fmt}.${msg.changed ? ' Your team was taken, so you got another.' : ''} Waiting for the host to start…`;
+      break;
+    case 'toss': {
+      show('toss');
+      const body = $('toss-body');
+      if (msg.phase === 'spin') body.innerHTML = '<div class="coin spin">?</div><p>Tossing…</p>';
+      else if (msg.phase === 'lost') body.innerHTML = `<div class="coin">LOST</div><p>${esc(msg.text)} — waiting for their choice…</p>`;
+      else if (msg.phase === 'won') {
+        body.innerHTML = '<div class="coin">WON</div><p>You won the toss!</p><div class="row"><button id="t-bat">Bat first</button><button id="t-bowl">Bowl first</button></div>';
+        $('t-bat').onclick = () => { online?.link.send({ t: 'tossChoice', bat: true }); body.querySelector('.row').remove(); };
+        $('t-bowl').onclick = () => { online?.link.send({ t: 'tossChoice', bat: false }); body.querySelector('.row').remove(); };
+      } else if (msg.phase === 'done') body.insertAdjacentHTML('beforeend', `<p>${esc(msg.text)}</p>`);
+      break;
+    }
+    case 'start': {
+      if (guest) { guest.destroy(); guest = null; }
+      if (game) { game.destroy(); game = null; }
+      sound.init(); sound.resume();
+      ensureWorld(!!msg.night);
+      guest = new GuestView({ world, hud, sound, link: online.link, ballColor: msg.ball === 'red' ? 'red' : 'white', onPause: guestPause });
+      guest.touchDir = touchDir;
+      show(null);
+      hud.show();
+      hud.setAutoplay(false);
+      netStatus();
+      break;
+    }
+    case 'screen': {
+      if (msg.kind === 'none') { show(null); hud.show(); break; }
+      hud.hide();
+      $('break-title').textContent = String(msg.title ?? '');
+      if (msg.kind === 'result') $('break-title').innerHTML = `<div class="result-banner">${esc(msg.title)}</div>`;
+      $('break-sub').textContent = String(msg.sub ?? '');
+      $('break-card').innerHTML = safeHTML(msg.card ?? '');
+      $('break-btns').innerHTML = msg.kind === 'result'
+        ? '<p class="sub">The host can start a rematch.</p><button id="g-menu" class="ghost">Leave</button>'
+        : '<p class="sub">Waiting for the host to start the next innings…</p>';
+      if ($('g-menu')) $('g-menu').onclick = goMenu;
+      show('break');
+      break;
+    }
+    case 'paused':
+      $('np-title').textContent = msg.by === 'you' ? 'Paused' : 'Paused by the host';
+      $('np-cardbox').innerHTML = '';
+      online.card = msg.card;
+      show('npause');
+      break;
+    case 'resumed': if (!$('s-npause').classList.contains('hidden')) show(null); break;
+    default:
+      if (guest) guest.handle(msg);
+  }
+}
+
+function guestPause() { online?.link.send({ t: 'pause' }); }
+$('np-resume').onclick = () => online?.link.send({ t: 'resume' });
+$('np-card').onclick = () => { $('np-cardbox').innerHTML = safeHTML(online?.card ?? ''); };
+$('np-quit').onclick = goMenu;
+
+function guestLost() {
+  if (!online) return;
+  const wasPlaying = !!guest;
+  endOnline();
+  if (wasPlaying || $('s-online').classList.contains('hidden')) {
+    hud.hide();
+    $('break-title').textContent = 'Connection lost';
+    $('break-sub').textContent = 'The host left or the connection dropped.';
+    $('break-card').innerHTML = '';
+    $('break-btns').innerHTML = '<button id="g-menu">Main menu</button>';
+    $('g-menu').onclick = goMenu;
+    show('break');
+  } else {
+    $('on-join').disabled = false;
+    $('on-jstatus').textContent = 'The host closed the room.';
+  }
+}
+
+// ------------------------------------------------------------------ app shell: full screen, install, offline
+function toggleFullscreen() {
+  const d = document;
+  if (d.fullscreenElement) { d.exitFullscreen?.(); return; }
+  const el = d.documentElement;
+  (el.requestFullscreen?.({ navigationUI: 'hide' }) ?? Promise.reject())
+    .then(() => screen.orientation?.lock?.('landscape').catch(() => {}))
+    .catch(() => {});
+}
+
+let installEvent = null;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvent = e; $('btn-install').classList.remove('hidden'); });
+window.addEventListener('appinstalled', () => $('btn-install').classList.add('hidden'));
+$('btn-install').onclick = async () => {
+  if (!installEvent) return;
+  installEvent.prompt();
+  await installEvent.userChoice.catch(() => {});
+  installEvent = null;
+  $('btn-install').classList.add('hidden');
+};
+const updateOffline = () => { $('offline-note').textContent = navigator.onLine ? '' : 'Offline mode: every match type except online play works without internet.'; };
+window.addEventListener('online', updateOffline);
+window.addEventListener('offline', updateOffline);
+updateOffline();
+// cache the game so it plays offline (production builds only)
+if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+}
+
 // ------------------------------------------------------------------ boot
 ensureWorld(false);
 goMenu();
 requestAnimationFrame(loop);
-window.__debug = { get game() { return game; }, get match() { return match; }, THREE };
+{
+  const join = cleanCode(new URLSearchParams(location.search).get('join'));
+  if (join.length === 5) { history.replaceState(null, '', location.pathname); openOnline(join); }
+}
+window.__debug = { get game() { return game; }, get match() { return match; }, get guest() { return guest; }, get online() { return online; }, THREE };
 
 // dev helpers for automated playtesting (console only)
 if (import.meta.env.DEV) {

@@ -8,6 +8,9 @@ import {
 import { chooseBowler, simulateOver, simulateInnings, aggression, isSpinner, maybeDeclare, bowlingOptions } from './sim.js';
 import { commentaryFor } from './commentary.js';
 
+const NULL_HUD = new Proxy({}, { get: () => () => {} });
+const SOUND_FX = new Set(['bat', 'edge', 'bounce', 'pad', 'stumps', 'click', 'cheer', 'groan', 'tone']);
+
 const DT = 1 / 240;
 const LEAD = 0.2; // seconds from key press to bat reaching the ball
 const CREASE_Z = PITCH_HALF - 1.22 - 0.25;
@@ -29,9 +32,22 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const darken = (hex, k = 0.55) => { const c = new THREE.Color(hex); c.multiplyScalar(k); return `#${c.getHexString()}`; };
 
 export class Game {
-  constructor({ world, match, hud, sound, settings, callbacks }) {
-    this.w = world; this.m = match; this.hud = hud; this.snd = sound;
+  // net: present when this machine hosts an online match; the other player's side is then 'remote'.
+  constructor({ world, match, hud, sound, settings, callbacks, net = null }) {
+    this.w = world; this.m = match;
+    this.net = net;
+    this.lhud = hud; // this player's screen
+    this.hud = net ? net.broadcastHud(hud) : hud; // both screens
+    this.rhud = net ? net.remoteHud() : NULL_HUD; // the other player's screen
+    this.snd = net ? new Proxy(sound, {
+      get: (t, k) => {
+        const v = t[k];
+        if (typeof v !== 'function') return v;
+        return SOUND_FX.has(k) ? (...a) => { net.event('snd', [k, ...a]); return v.apply(t, a); } : v.bind(t);
+      },
+    }) : sound;
     this.set = settings; this.cb = callbacks;
+    this.rkeys = {}; // keys held by the remote player
     this.scene = world.scene; this.cam = world.camera;
     this.keys = {};
     this.autoplay = settings.playMode === 'watch';
@@ -66,8 +82,11 @@ export class Game {
     this.raycaster = new THREE.Raycaster();
     this.groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
     this.onPointer = (e) => this.pointer(e);
-    this.onClick = (e) => { if (this.state === 'aim' && this.userBowling() && e.target === this.w.renderer.domElement) this.startRunup(); };
+    // click to bowl with a mouse; on touch screens dragging aims and the BOWL button runs in
+    this.onPointerDown = (e) => { this.lastPointer = e.pointerType; this.pointer(e); };
+    this.onClick = (e) => { if (this.lastPointer === 'mouse' && this.state === 'aim' && this.userBowling() && e.target === this.w.renderer.domElement) this.startRunup(); };
     world.renderer.domElement.addEventListener('pointermove', this.onPointer);
+    world.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
     world.renderer.domElement.addEventListener('click', this.onClick);
   }
 
@@ -76,6 +95,7 @@ export class Game {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     this.w.renderer.domElement.removeEventListener('pointermove', this.onPointer);
+    this.w.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
     this.w.renderer.domElement.removeEventListener('click', this.onClick);
     this.clearFigures();
     this.scene.remove(this.ballMesh, this.trail);
@@ -85,8 +105,26 @@ export class Game {
   get inn() { return this.m.cur; }
   humanCanBat() { return ['both', 'bat'].includes(this.set.playMode); }
   humanCanBowl() { return ['both', 'bowl'].includes(this.set.playMode); }
-  userBatting() { return !this.autoplay && this.m.userSide === this.inn.bat && this.humanCanBat(); }
-  userBowling() { return !this.autoplay && this.m.userSide === this.inn.bowl && this.humanCanBowl(); }
+  // Who controls a side: 'local' (this device), 'remote' (online opponent) or 'ai'.
+  ctrl(side) {
+    if (this.net) {
+      if (side === this.m.userSide) return this.autoplay ? 'ai' : 'local';
+      return this.net.connected && !this.net.remoteAuto ? 'remote' : 'ai';
+    }
+    if (side !== this.m.userSide || this.autoplay) return 'ai';
+    return (side === this.inn.bat ? this.humanCanBat() : this.humanCanBowl()) ? 'local' : 'ai';
+  }
+  batCtl() { return this.ctrl(this.inn.bat); }
+  bowlCtl() { return this.ctrl(this.inn.bowl); }
+  userBatting() { return this.batCtl() === 'local'; }
+  userBowling() { return this.bowlCtl() === 'local'; }
+  humanBatting() { return this.batCtl() !== 'ai'; }
+  humanBowling() { return this.bowlCtl() !== 'ai'; }
+  hudOf(ctl) { return ctl === 'local' ? this.lhud : ctl === 'remote' ? this.rhud : NULL_HUD; }
+
+  breakStumps(i, dir, power) { this.w.stumps[i].break(dir, power); this.net?.event('stumps', [i, dir.x, dir.y, dir.z, power]); }
+  resetStumps() { this.w.stumps.forEach((s) => s.reset()); this.net?.event('stumpsReset', []); }
+  cheer(level) { this.w.cheer(level); this.net?.event('cheer', [level]); }
 
   // Should this innings be calculated instantly (user's side not played in this mode)?
   instantInnings() {
@@ -99,9 +137,26 @@ export class Game {
 
   toggleAutoplay() {
     this.autoplay = !this.autoplay;
-    this.hud.flash(this.autoplay ? 'AUTOPLAY ON' : 'AUTOPLAY OFF', 'info', 1.2);
-    this.hud.setAutoplay(this.autoplay);
-    if (this.state === 'aim' && this.autoplay) { this.aiChooseDelivery(); this.startRunup(); }
+    this.lhud.flash(this.autoplay ? 'AUTOPLAY ON' : 'AUTOPLAY OFF', 'info', 1.2);
+    this.lhud.setAutoplay(this.autoplay);
+    this.handOver();
+  }
+
+  // the online opponent switched their autoplay
+  toggleRemoteAutoplay() {
+    if (!this.net) return;
+    this.net.remoteAuto = !this.net.remoteAuto;
+    this.rhud.flash(this.net.remoteAuto ? 'AUTOPLAY ON' : 'AUTOPLAY OFF', 'info', 1.2);
+    this.rhud.setAutoplay(this.net.remoteAuto);
+    this.handOver();
+  }
+
+  // control of a side changed mid-ball (autoplay toggled, opponent left): let the AI pick up any pending input
+  handOver() {
+    if (this.state === 'aim' && !this.humanBowling()) { this.hud.deliveries(null); this.aiChooseDelivery(); this.startRunup(); }
+    if (this.state === 'select' && !this.humanBowling()) { this.hud.closeOverlays(); this.newBall(); }
+    if (this.meter && !this.humanBowling() && this.meter.locked == null) this.meter.locked = 0.77;
+    if (this.state === 'flight' && !this.shot && !this.aiShotPlan && !this.humanBatting()) this.aiBat();
     this.refreshHints();
   }
 
@@ -153,6 +208,7 @@ export class Game {
     this.umpires = [new Humanoid({ umpire: true }), new Humanoid({ umpire: true })];
     this.umpires.forEach((h) => this.addFig(h, 'ump'));
     for (const fg of this.figs) fg.h.setShadow(shadows);
+    if (this.net) this.net.event('figs', [this.figs.map((fg) => fg.h.opts)]);
   }
 
   addFig(h, kind, player) {
@@ -179,11 +235,11 @@ export class Game {
   newBall() {
     const inn = this.inn;
     if (inn.closed) return;
-    this.w.stumps.forEach((s) => s.reset());
+    this.resetStumps();
     this.w.pitchSpot.visible = false;
     this.ball.reset();
     this.shot = null; this.contact = null; this.live = null; this.outcome = null;
-    this.pressT = null; this.advance = 0; this.meter = null;
+    this.pressT = null; this.advance = 0; this.meter = null; this.remoteNoShot = false; this.holdT = 0;
     this.deadInfo = null; this.padChecked = false; this.stumpsChecked = false; this.del = null;
     this.lbw = null; this.replayAfter = false; this.aiShotPlan = null; this.shotAnimT = undefined;
     this.replayFrames = [];
@@ -191,12 +247,17 @@ export class Game {
     this.hud.update(this.m);
 
     if (!inn.currentBowler) {
-      if (this.userBowling()) {
+      if (this.humanBowling()) {
         this.state = 'select';
         const opts = bowlingOptions(this.m.xis[inn.bowl]);
         const all = this.m.xis[inn.bowl];
         const list = [...opts, ...all.filter((p) => !opts.includes(p))].map((p) => ({ p, ok: this.m.canBowl(p.id), fig: inn.bowlers[p.id] }));
-        this.hud.bowlerSelect(list, this.m.fmt, (id) => { this.m.setBowler(id); this.newBall(); });
+        this.hudOf(this.bowlCtl()).bowlerSelect(list, this.m.fmt, (id) => {
+          if (this.state !== 'select' || inn.currentBowler) return;
+          if (!this.m.player(inn.bowl, id) || !this.m.canBowl(id)) { this.newBall(); return; } // ask again
+          this.m.setBowler(id); this.newBall();
+        });
+        this.refreshHints();
         this.positionForBall();
         return;
       }
@@ -209,14 +270,14 @@ export class Game {
     this.spin = isSpinStyle(this.bowler.style);
     this.dels = deliverySet(this.bowler.style);
     if (this.deliveryIdx >= this.dels.length) this.deliveryIdx = 0;
-    if (!this.userBowling()) this.around = Math.random() < (this.spin ? 0.3 : 0.15);
+    if (!this.humanBowling()) this.around = Math.random() < (this.spin ? 0.3 : 0.15);
     this.positionForBall();
 
-    if (this.userBowling()) {
+    if (this.humanBowling()) {
       this.state = 'aim';
       if (!this.markerSet) this.resetMarker();
       this.w.marker.visible = true;
-      this.hud.deliveries(this.dels, this.deliveryIdx);
+      this.hudOf(this.bowlCtl()).deliveries(this.dels, this.deliveryIdx);
     } else {
       this.state = 'aiAim';
       this.timer = this.autoplay && this.set.playMode === 'watch' ? 0.5 : 0.8;
@@ -233,22 +294,30 @@ export class Game {
   }
 
   refreshHints() {
+    this.showHints(this.lhud, 'local', this.autoplay);
+    if (this.net) this.showHints(this.rhud, 'remote', this.net.remoteAuto);
+  }
+
+  showHints(hud, who, auto) {
     let h = '';
-    if (this.autoplay) h = '<b>AUTOPLAY</b> — press <kbd>Z</kbd> to take control · <kbd>Esc</kbd> menu';
-    else if (this.userBatting()) {
+    const inn = this.inn;
+    const bat = inn && this.batCtl() === who; const bowl = inn && this.bowlCtl() === who;
+    hud.role(bat ? 'bat' : bowl ? 'bowl' : 'watch', { spin: !!this.spin, manual: bat && this.set.manualRun && who === 'local' });
+    if (auto) h = '<b>AUTOPLAY</b> — press <kbd>Z</kbd> to take control · <kbd>Esc</kbd> menu';
+    else if (bat) {
       h = `<b>BAT</b> &nbsp;<kbd>←↑→↓</kbd>/<kbd>WASD</kbd> direction · <kbd>J</kbd>/<kbd>Space</kbd> ground · <kbd>K</kbd>/<kbd>Shift</kbd> loft · <kbd>L</kbd> defend · <kbd>H</kbd> leave${this.spin ? ' · <kbd>F</kbd> charge' : ''}`;
-      if (this.set.manualRun) h += ' · <kbd>R</kbd> run · <kbd>X</kbd> back';
+      if (this.set.manualRun && who === 'local') h += ' · <kbd>R</kbd> run · <kbd>X</kbd> back';
       h += ' · <kbd>Z</kbd> autoplay';
-    } else if (this.userBowling()) {
+    } else if (bowl) {
       h = '<b>BOWL</b> &nbsp;<kbd>1-8</kbd> delivery · <kbd>WASD</kbd>/<kbd>arrows</kbd>/mouse aim · <kbd>Space</kbd>/click run-up, then <kbd>Space</kbd> in the green · <kbd>O</kbd> over/around · <kbd>G</kbd> field · <kbd>Z</kbd> autoplay';
-    } else h = 'Watching… <kbd>Esc</kbd> menu';
-    this.hud.hint(h);
+    } else h = this.net ? 'Opponent to play… <kbd>Esc</kbd> menu' : 'Watching… <kbd>Esc</kbd> menu';
+    hud.hint(h);
   }
 
   fieldPreset() {
     const f = this.m.fmt;
     const inn = this.inn;
-    const mode = FIELD_MODES[this.userBowling() ? this.fieldMode : 0];
+    const mode = FIELD_MODES[this.humanBowling() ? this.fieldMode : 0];
     if (mode === 'attack') return this.spin ? FIELDS.testSpin : FIELDS.testPace;
     if (mode === 'defend') return FIELDS.defend;
     if (mode === 'balanced') return FIELDS.middle;
@@ -382,8 +451,9 @@ export class Game {
     this.timer = 0;
     this.runDur = this.spin ? 1.05 : 1.85;
     this.runStartZ = PITCH_HALF + (this.spin ? 7 : 16);
-    this.meter = this.userBowling() ? { v: 0, locked: null } : null;
-    if (this.meter) this.hud.meter(true, 0);
+    this.meter = this.humanBowling() ? { v: 0, locked: null, who: this.bowlCtl() } : null;
+    // the remote screen animates its own needle over runDur, so its press is judged on what that player saw
+    if (this.meter) this.hudOf(this.meter.who).meter(true, 0, false, this.runDur);
     this.recordStart = true;
   }
 
@@ -399,7 +469,7 @@ export class Game {
       sigma = err < 0.05 ? 0.035 : err < 0.15 ? 0.13 : 0.32;
       speedMul = 1 + (0.05 - Math.min(err, 0.2)) * 0.35;
       accText = err < 0.05 ? 'PERFECT RELEASE' : err < 0.15 ? 'GOOD RELEASE' : 'POOR RELEASE';
-      this.hud.meter(false);
+      this.hudOf(this.meter.who).meter(false);
       if (this.set.difficulty === 'easy') sigma *= 0.7;
     } else {
       sigma = 0.05 + ((100 - b.bowl) / 100) * 0.3;
@@ -450,7 +520,11 @@ export class Game {
     else if (accText) this.hud.timing(accText);
     this.hud.speed(kmh, d.name);
     this.ballMesh.visible = true;
-    if (!this.userBatting()) this.aiBat();
+    // when the opponent bats online, tell their screen when the ball reaches the bat (for lag compensation)
+    const cross = predictCross(this.ball, this.batterContactZ(true));
+    this.contactT = cross ? cross.t : 0.6;
+    if (this.batCtl() === 'remote') this.net.event('delivery', [this.contactT]);
+    if (!this.humanBatting()) this.aiBat();
     this.snd.click();
   }
 
@@ -472,8 +546,10 @@ export class Game {
     return { x, y };
   }
 
-  playShot(type, dirOverride = null, pressDelay = 0) {
-    if (this.shot || !['runup', 'flight'].includes(this.state)) return;
+  // pressAt: ball time at which the press happened (remote players press against a slightly delayed picture)
+  playShot(type, dirOverride = null, pressDelay = 0, pressAt = null) {
+    if (this.shot || !['runup', 'flight', 'delivering'].includes(this.state)) return;
+    if (this.state === 'delivering' && type !== 'advance') return;
     if (this.state === 'runup' && type !== 'advance') return;
     if (type === 'advance') {
       if (!this.spin || this.state !== 'runup') return;
@@ -498,7 +574,7 @@ export class Game {
     const kind = shotKind(angleRel, type);
     const tArrive = cross ? cross.t : 0.05;
     this.shot = {
-      type, kind, angleRel, front, contactZ: cz, pressT: this.ballT + pressDelay,
+      type, kind, angleRel, front, contactZ: cz, pressT: pressAt ?? this.ballT + pressDelay,
       animStart: this.ballT + pressDelay, animContact: this.ballT + Math.max(tArrive, pressDelay + 0.06),
     };
     const sH = this.sFig;
@@ -592,7 +668,7 @@ export class Game {
       difficulty: this.del.difficulty,
     });
     s.result = res.result;
-    if (this.userBatting() || this.set.showTiming) this.hud.timing(res.timing.label);
+    if (this.humanBatting() || this.set.showTiming) this.hud.timing(res.timing.label);
     if (res.result === 'miss') return;
     if (res.result === 'edge') this.snd.edge(); else this.snd.bat(Math.min(1.2, res.q + 0.2));
     ball.mode = 'free';
@@ -920,7 +996,7 @@ export class Game {
     // map runner to player id: 's' started as striker
     const id = danger.w === 's' ? inn.striker : inn.nonStriker;
     L.wicket = { kind: 'runout', fielderName: L.plan.f.player.name, fielderId: L.plan.f.player.id, batterId: id };
-    this.w.stumps[th.end < 0 ? 0 : 1].break(new THREE.Vector3(0, 0, -th.end), 0.6);
+    this.breakStumps(th.end < 0 ? 0 : 1, new THREE.Vector3(0, 0, -th.end), 0.6);
     this.snd.stumps();
     L.run = null;
     this.endLive('runout');
@@ -935,16 +1011,16 @@ export class Game {
       L.run = null;
       this.hud.flash(reason === 'six' ? 'SIX!' : 'FOUR!', reason, 1.8);
       this.snd.cheer(reason === 'six' ? 1 : 0.7);
-      this.w.cheer(reason === 'six' ? 1 : 0.6);
+      this.cheer(reason === 'six' ? 1 : 0.6);
     } else if (reason === 'caught') {
       L.run = null;
       this.hud.flash('CAUGHT!', 'out', 2);
       this.snd.cheer(0.9);
-      this.w.cheer(0.8);
+      this.cheer(0.8);
     } else if (reason === 'runout') {
       this.hud.flash('RUN OUT!', 'out', 2);
       this.snd.cheer(0.9);
-      this.w.cheer(0.8);
+      this.cheer(0.8);
     }
   }
 
@@ -990,7 +1066,7 @@ export class Game {
     const bs = inn.batters[batter.id];
     if (bs && !bs.out && o.runs && (bs.runs >= 50 && bs.runs - o.runs < 50 || bs.runs >= 100 && bs.runs - o.runs < 100)) {
       this.hud.flash(`${batter.name} — ${bs.runs >= 100 ? 'HUNDRED!' : 'FIFTY!'}`, 'six', 2.5);
-      this.snd.cheer(1, 3.5); this.w.cheer(1);
+      this.snd.cheer(1, 3.5); this.cheer(1);
       this.sFig.apply('raiseBat', 0);
     }
     this.lastReplay = this.replayFrames.length > 20 ? this.replayFrames : this.lastReplay;
@@ -1009,13 +1085,13 @@ export class Game {
     this.pendingEv = null;
     if (ev && ev.inningsEnd) { this.state = 'innbreak'; this.cb.onInningsEnd(); return; }
     // AI declaration (Tests)
-    if (this.m.format.innings === 2 && this.m.userSide !== this.inn.bat && maybeDeclare(this.m)) {
+    if (this.m.format.innings === 2 && !this.humanBatting() && this.ctrl(this.inn.bat) === 'ai' && this.inn.bat !== this.m.userSide && maybeDeclare(this.m)) {
       this.hud.flash(`${this.m.teams[this.inn.bat].short} DECLARE`, 'info', 2);
       this.state = 'innbreak'; this.cb.onInningsEnd(); return;
     }
     if (ev && ev.overEnd) {
       this.hud.overSummary(this.inn);
-      if (this.userBowling()) this.markerSet = false;
+      if (this.humanBowling()) this.markerSet = false;
     }
     this.newBall();
   }
@@ -1043,9 +1119,9 @@ export class Game {
       this.stumpsChecked = true;
       const hit = Math.abs(b.pos.x) < 0.114 + R && b.pos.y < 0.71 + R;
       if (hit && !this.advanceRecovered) {
-        this.w.stumps[0].break(b.vel.clone().normalize(), 1);
+        this.breakStumps(0, b.vel.clone().normalize(), 1);
         this.snd.stumps();
-        this.w.cheer(0.8); this.snd.cheer(0.9);
+        this.cheer(0.8); this.snd.cheer(0.9);
         b.vel.multiplyScalar(0.3);
         if (this.del.noBall || inn.freeHit) { this.hud.flash('Bowled… but ' + (this.del.noBall ? 'NO BALL' : 'FREE HIT'), 'warn', 1.5); this.deadBall({}); return true; }
         this.hud.flash('BOWLED!', 'out', 2);
@@ -1067,7 +1143,7 @@ export class Game {
     if (b.pos.z <= kp.z + 0.3) {
       const stumped = this.advance > 0 && this.spin && (!shot || shot.result === 'miss');
       if (stumped && Math.random() < 0.85 && !this.del.noBall && !this.del.wide) {
-        this.w.stumps[0].break(new THREE.Vector3(0, 0, 1), 0.5);
+        this.breakStumps(0, new THREE.Vector3(0, 0, 1), 0.5);
         this.snd.stumps();
         this.hud.flash('STUMPED!', 'out', 2);
         this.deadBall({ wicket: { kind: 'stumped', fielderName: this.keeperFig.player.name, fielderId: this.keeperFig.player.id } });
@@ -1103,7 +1179,8 @@ export class Game {
     // who may review: batting side if given out, bowling side if not out
     const side = given ? inn.bat : inn.bowl;
     const key = given ? 'reviews' : 'bowlReviews';
-    const human = given ? this.userBatting() : this.userBowling();
+    const who = given ? this.batCtl() : this.bowlCtl();
+    const human = who !== 'ai';
     const runReview = () => {
       inn[key]--;
       if (given !== actualOut) inn[key]++; // successful review is retained
@@ -1112,7 +1189,10 @@ export class Game {
     };
     this.later(0.9, () => {
       if (human && inn[key] > 0) {
-        this.hud.review(given, inn[key], (yes) => (yes ? runReview() : decide(given)));
+        let done = false;
+        const answer = (yes) => { if (done) return; done = true; if (yes) runReview(); else decide(given); };
+        this.hudOf(who).review(given, inn[key], answer);
+        if (who === 'remote') this.later(9, () => answer(false)); // no reply from the opponent
       } else if (!human && inn[key] > 0 && given !== actualOut && Math.random() < 0.7) {
         this.hud.flash(`${this.m.teams[side].short} REVIEW`, 'info', 1.2);
         runReview();
@@ -1134,43 +1214,66 @@ export class Game {
     this.keys[e.code] = true;
     this.snd.resume();
     if (this.paused) return;
-    const c = e.code;
-    if (c === 'Escape') { this.cb.onPause(); return; }
-    if (c === 'KeyZ') { this.toggleAutoplay(); return; }
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+    this.input(e.code, e.key, 'local');
+  }
+
+  // A key press from this device ('local') or from the online opponent ('remote').
+  // extra (remote only): { d: [x, y] shot direction, bt: ball time the opponent saw when pressing }
+  input(c, key, who, extra = {}) {
+    if (this.paused) return;
+    if (c === 'Escape') { if (who === 'local') this.cb.onPause(); else this.cb.onRemotePause?.(); return; }
+    if (c === 'KeyZ') { if (who === 'local') this.toggleAutoplay(); else this.toggleRemoteAutoplay(); return; }
     if (c === 'KeyP' && ['after', 'aim', 'aiAim', 'select'].includes(this.state) && this.lastReplay) { this.startReplay(true); return; }
     if (this.state === 'replay' && (c === 'Space' || c === 'Enter')) { this.endReplay(); return; }
+    const hud = this.hudOf(who);
 
-    if (this.userBowling()) {
+    if (this.bowlCtl() === who) {
       if (this.state === 'aim') {
-        const n = parseInt(e.key, 10);
+        const n = parseInt(key, 10);
         if (n >= 1 && n <= this.dels.length) {
           this.deliveryIdx = n - 1;
           const d = this.dels[this.deliveryIdx];
           if (d.id === 'yorker') this.marker.z = -PITCH_HALF + 0.8;
           if (d.id === 'bouncer') this.marker.z = -PITCH_HALF + 10.8;
-          this.hud.deliveries(this.dels, this.deliveryIdx);
+          hud.deliveries(this.dels, this.deliveryIdx);
           this.snd.click();
         }
         if (c === 'KeyO') { this.around = !this.around; this.positionForBall(); this.hud.timing(this.around ? 'Around the wicket' : 'Over the wicket'); }
         if (c === 'KeyG') { this.fieldMode = (this.fieldMode + 1) % FIELD_MODES.length; this.positionForBall(); this.hud.timing(`Field: ${FIELD_MODES[this.fieldMode]}`); }
-        if (c === 'Space' || c === 'Enter') { e.preventDefault(); this.startRunup(); }
-      } else if (this.state === 'runup' && (c === 'Space' || c === 'Enter') && this.meter && this.meter.locked == null) {
-        e.preventDefault();
+        if (c === 'Space' || c === 'Enter') this.startRunup();
+      } else if (who === 'local' && this.state === 'runup' && (c === 'Space' || c === 'Enter') && this.meter && this.meter.locked == null) {
         this.meter.locked = this.meter.v;
-        this.hud.meter(true, this.meter.v, true);
+        this.lhud.meter(true, this.meter.v, true);
       }
     }
-    if (this.userBatting()) {
-      if (c === 'KeyJ' || c === 'Space') { e.preventDefault(); this.playShot('ground'); }
-      if (c === 'KeyK' || c === 'ShiftLeft' || c === 'ShiftRight') this.playShot('loft');
-      if (c === 'KeyL') this.playShot('defend');
-      if (c === 'KeyH') this.playShot('leave', { x: 0, y: 0 });
+    if (this.batCtl() === who) {
+      const dir = who === 'remote' && Array.isArray(extra.d) ? { x: clamp(+extra.d[0] || 0, -1, 1), y: clamp(+extra.d[1] || 0, -1, 1) } : null;
+      // the opponent pressed while watching a slightly delayed picture: judge the press at the ball time they saw
+      let at = null;
+      if (who === 'remote' && Number.isFinite(extra.bt) && this.state === 'flight') at = clamp(extra.bt, 0, this.ballT);
+      if (c === 'KeyJ' || c === 'Space') this.playShot('ground', dir, 0, at);
+      if (c === 'KeyK' || c === 'ShiftLeft' || c === 'ShiftRight') this.playShot('loft', dir, 0, at);
+      if (c === 'KeyL') this.playShot('defend', dir, 0, at);
+      if (c === 'KeyH') this.playShot('leave', { x: 0, y: 0 }, 0, at);
       if (c === 'KeyF') this.playShot('advance');
-      if (c === 'KeyR' && this.state === 'live' && this.set.manualRun) this.callRun();
-      if (c === 'KeyX' && this.state === 'live' && this.set.manualRun) this.sendBack();
+      if (who === 'local' && c === 'KeyR' && this.state === 'live' && this.set.manualRun) this.callRun();
+      if (who === 'local' && c === 'KeyX' && this.state === 'live' && this.set.manualRun) this.sendBack();
     }
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(c)) e.preventDefault();
   }
+
+  // other online messages from the opponent
+  remoteAim(x, z) {
+    if (this.state !== 'aim' || this.bowlCtl() !== 'remote') return;
+    this.marker.x = clamp(+x || 0, -1.6, 1.6);
+    this.marker.z = clamp(+z || 0, -PITCH_HALF + 0.3, -PITCH_HALF + 12);
+  }
+
+  remoteMeter(v) {
+    if (this.meter && this.meter.who === 'remote' && this.meter.locked == null && ['runup', 'delivering'].includes(this.state)) this.meter.locked = clamp(+v || 0, 0, 1);
+  }
+
+  remoteNoShotUntil(bt) { if (this.batCtl() === 'remote' && Number.isFinite(bt)) this.remoteNoShot = Math.max(this.remoteNoShot || 0, bt); }
 
   pointer(e) {
     if (this.state !== 'aim' || !this.userBowling()) return;
@@ -1297,7 +1400,7 @@ export class Game {
         break;
       }
       case 'aim': {
-        const k = this.keys;
+        const k = this.bowlCtl() === 'remote' ? this.rkeys : this.keys;
         const sx = 0.9 * dt; const sz = 3.2 * dt;
         if (k.ArrowLeft || k.KeyA) this.marker.x -= sx;
         if (k.ArrowRight || k.KeyD) this.marker.x += sx;
@@ -1339,6 +1442,8 @@ export class Game {
         const bf = this.bowlerFig.h;
         bf.root.position.z = PITCH_HALF - 0.6 - t * 1.2;
         bf.apply('bowl', t, { phase: 'deliver', arm: this.bowler.bowlArm });
+        // an online bowler's needle press may still be on its way: hold the release briefly for it
+        if (t >= 0.55 && this.meter?.who === 'remote' && this.meter.locked == null && this.holdT < 0.6) { this.timer -= dt; this.holdT += dt; break; }
         if (t >= 0.55 && this.ball.mode === 'held') { this.release(); this.state = 'flight'; this.timer = 0; }
         break;
       }
@@ -1354,6 +1459,12 @@ export class Game {
           this.playShot(p.type, p.dir);
         }
         let acc = dt;
+        // online batter: don't let the ball reach the bat until their press (or "no shot") has arrived
+        if (this.batCtl() === 'remote' && !this.shot && this.contactT != null) {
+          const limit = this.contactT - 0.004;
+          const waiting = (this.remoteNoShot || 0) < this.contactT - 0.01 && this.holdT < 0.45;
+          if (waiting && this.ballT + acc > limit) { const allowed = Math.max(0, limit - this.ballT); this.holdT += acc - allowed; acc = allowed; }
+        }
         while (acc > 1e-6 && this.state === 'flight') {
           const s = Math.min(DT, acc); acc -= s;
           const prevZ = this.ball.pos.z;
@@ -1403,6 +1514,22 @@ export class Game {
     if (['flight', 'live', 'deadwait', 'delivering', 'runup'].includes(this.state) || (this.state === 'after' && this.timer > 0.6)) this.record();
     this.syncBall();
     this.updateCamera(dt);
+    if (this.net) this.net.tick(this, dt);
+  }
+
+  // what the online opponent's screen needs to draw this frame
+  snapshot() {
+    const q = (v) => Math.round(v * 1000) / 1000;
+    const b = this.ballMesh;
+    const mk = this.w.marker; const ps = this.w.pitchSpot;
+    return {
+      ht: q(this.time), bt: q(this.ballT || 0), st: this.state,
+      b: [q(b.position.x), q(b.position.y), q(b.position.z), b.visible ? 1 : 0, this.trail.visible ? 1 : 0],
+      h: this.figs.map((fg) => { const r = fg.h.root; return [q(r.position.x), q(r.position.y), q(r.position.z), q(r.rotation.y), fg.h.pose.name, q(fg.h.pose.t || 0), fg.h.pose.p]; }),
+      c: [q(this.cam.position.x), q(this.cam.position.y), q(this.cam.position.z), q(this.camLook.x), q(this.camLook.y), q(this.camLook.z), q(this.cam.fov), q(this.cam.userData.fovBase ?? 16)],
+      mk: mk.visible ? [q(mk.position.x), q(mk.position.z), q(mk.scale.x)] : null,
+      ps: ps.visible ? [q(ps.position.x), q(ps.position.z)] : null,
+    };
   }
 
   idleAnims() {

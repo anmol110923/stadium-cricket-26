@@ -13,50 +13,31 @@ export class Hud {
   show() { this.root.classList.remove('hidden'); }
   hide() { this.root.classList.add('hidden'); this.closeOverlays(); }
 
-  update(m) {
-    const inn = m.cur;
-    if (!inn) return;
-    const bat = m.teams[inn.bat]; const bowl = m.teams[inn.bowl];
-    const bpo = m.fmt.bpo;
-    $('sb-team').textContent = bat.short;
-    $('sb-team').style.background = bat.colors[0];
-    $('sb-team').style.color = contrast(bat.colors[0]);
-    $('sb-score').textContent = `${inn.runs}-${inn.wkts}${inn.declared ? 'd' : ''}`;
-    $('sb-overs').textContent = `${oversText(inn.balls, bpo)}${inn.maxBalls ? ` / ${inn.maxBalls / bpo}` : ''} ov`;
-    let info = `CRR ${m.runRate().toFixed(2)}`;
-    const rr = m.requiredRate();
-    if (inn.target != null) {
-      const need = inn.target - inn.runs;
-      info = inn.maxBalls ? `Need ${need} off ${inn.maxBalls - inn.balls} · RRR ${rr != null ? rr.toFixed(2) : '-'}` : `Need ${need} to win`;
-    } else if (m.format.innings === 2 && m.innings.filter((i) => !i.superOver).length > 1) {
-      const lead = m.totals(inn.bat) - m.totals(inn.bowl);
-      info = lead >= 0 ? `Lead by ${lead}` : `Trail by ${-lead}`;
-    }
-    if (inn.superOver) info = `SUPER OVER · ${info}`;
-    $('sb-info').textContent = info;
-    const tags = [];
-    if (inn.freeHit) tags.push('<span class="tag fh">FREE HIT</span>');
-    if (m.isPowerplay()) tags.push('<span class="tag pp">POWERPLAY</span>');
-    if (m.format.innings === 2) {
-      const day = Math.min(m.format.days, Math.floor(m.totalOversBowledInMatch() / m.format.oversPerDay) + 1);
-      tags.push(`<span class="tag">DAY ${day}</span>`);
-    }
-    tags.push(`<span class="tag">DRS ${inn.reviews}</span>`);
-    $('sb-tags').innerHTML = tags.join('');
-    const row = (id, star) => {
-      const p = m.player(inn.bat, id); const b = inn.batters[id];
-      if (!p || !b) return '';
-      return `<div class="brow ${star ? 'on' : ''}"><span>${star ? '▸ ' : ''}${p.name}</span><b>${b.runs}</b><i>(${b.balls})</i></div>`;
-    };
-    $('sb-batters').innerHTML = row(inn.striker, true) + row(inn.nonStriker, false);
-    if (inn.currentBowler) {
-      const p = m.player(inn.bowl, inn.currentBowler); const b = inn.bowlers[p.id];
-      $('sb-bowler').innerHTML = `<span>${p.name}</span><b>${b.wkts}-${b.runs}</b><i>(${oversText(b.balls, bpo)})</i>`;
-    } else $('sb-bowler').innerHTML = `<span>${bowl.short} bowling</span>`;
-    const last = inn.overLog.length ? inn.overLog : [];
-    $('sb-over').innerHTML = last.map((s) => `<span class="bl ${s === 'W' ? 'w' : s === '4' ? 'f' : s === '6' ? 's' : s.includes('wd') || s.includes('nb') ? 'x' : ''}">${s}</span>`).join('');
-    const p = inn.partnership;
-    $('sb-part').textContent = `P'ship ${p.runs} (${p.balls})`;
+  // Score bug: scoreView() turns the match into plain data, renderScore() draws it (also used for a remote player's screen).
+  update(m) { const v = scoreView(m); if (v) this.renderScore(v); return v; }
+
+  renderScore(v) {
+    $('sb-team').textContent = v.team;
+    $('sb-team').style.background = safeColor(v.color);
+    $('sb-team').style.color = contrast(safeColor(v.color));
+    $('sb-score').textContent = v.score;
+    $('sb-overs').textContent = v.overs;
+    $('sb-info').textContent = v.info;
+    $('sb-tags').innerHTML = v.tags.map(([cls, t]) => `<span class="tag ${esc(cls)}">${esc(t)}</span>`).join('');
+    $('sb-batters').innerHTML = v.batters.map((b) => `<div class="brow ${b.on ? 'on' : ''}"><span>${b.on ? '▸ ' : ''}${esc(b.name)}</span><b>${+b.runs}</b><i>(${+b.balls})</i></div>`).join('');
+    $('sb-bowler').innerHTML = v.bowler.name
+      ? `<span>${esc(v.bowler.name)}</span><b>${esc(v.bowler.fig)}</b><i>(${esc(v.bowler.overs)})</i>`
+      : `<span>${esc(v.bowler.text)}</span>`;
+    $('sb-over').innerHTML = v.over.map((s) => `<span class="bl ${s === 'W' ? 'w' : s === '4' ? 'f' : s === '6' ? 's' : s.includes('wd') || s.includes('nb') ? 'x' : ''}">${esc(s)}</span>`).join('');
+    $('sb-part').textContent = v.part;
+  }
+
+  // Which controls to show on touch screens: 'bat' | 'bowl' | 'watch'
+  role(role, { spin = false, manual = false } = {}) {
+    this.root.classList.remove('r-bat', 'r-bowl', 'r-watch');
+    this.root.classList.add(`r-${role}`);
+    this.root.classList.toggle('spin', spin);
+    this.root.classList.toggle('manual', manual);
   }
 
   flash(text, cls = 'info', dur = 1.2) {
@@ -76,13 +57,14 @@ export class Hud {
 
   speed(kmh, name) {
     const el = $('speed');
-    el.innerHTML = `<b>${kmh.toFixed(1)}</b> km/h<br><span>${name}</span>`;
+    el.innerHTML = `<b>${(+kmh).toFixed(1)}</b> km/h<br><span>${esc(name)}</span>`;
     el.classList.add('show');
     clearTimeout(this.st); this.st = setTimeout(() => el.classList.remove('show'), 2600);
   }
 
   meter(visible, v = 0, locked = false) {
     const el = $('meter');
+    if (!el) return;
     el.classList.toggle('show', visible);
     if (!visible) return;
     $('meter-needle').style.left = `${Math.min(100, v * 100)}%`;
@@ -92,7 +74,7 @@ export class Hud {
   deliveries(list, sel) {
     const el = $('deliveries');
     if (!list) { el.classList.remove('show'); return; }
-    el.innerHTML = list.map((d, i) => `<div class="del ${i === sel ? 'on' : ''}" data-i="${i}"><kbd>${i + 1}</kbd>${d.name}</div>`).join('');
+    el.innerHTML = list.map((d, i) => `<div class="del ${i === sel ? 'on' : ''}" data-i="${i}"><kbd>${i + 1}</kbd>${esc(d.name)}</div>`).join('');
     el.classList.add('show');
     el.querySelectorAll('.del').forEach((n) => n.addEventListener('click', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: String(+n.dataset.i + 1), code: `Digit${+n.dataset.i + 1}` }));
@@ -109,12 +91,11 @@ export class Hud {
 
   setAutoplay(on) { $('btn-auto').classList.toggle('on', on); $('btn-auto').textContent = on ? 'AUTOPLAY: ON' : 'AUTOPLAY'; }
 
-  wicket(m, w) {
-    const inn = m.cur;
-    const p = m.player(inn.bat, w.id); const b = inn.batters[w.id];
-    if (!p || !b) return;
+  wicket(m, w) { const v = wicketView(m, w); if (v) this.renderWicket(v); return v; }
+
+  renderWicket(v) {
     const el = $('wicket-card');
-    el.innerHTML = `<div class="wn">${p.name}</div><div class="wd">${w.desc}</div><div class="ws"><b>${b.runs}</b> (${b.balls}) · 4s ${b.fours} · 6s ${b.sixes}</div>`;
+    el.innerHTML = `<div class="wn">${esc(v.name)}</div><div class="wd">${esc(v.desc)}</div><div class="ws"><b>${+v.runs}</b> (${+v.balls}) · 4s ${+v.fours} · 6s ${+v.sixes}</div>`;
     el.classList.add('show');
     setTimeout(() => el.classList.remove('show'), 3200);
   }
@@ -126,9 +107,9 @@ export class Hud {
 
   bowlerSelect(list, fmt, cb) {
     const el = $('bowler-select');
-    el.innerHTML = '<h3>Choose bowler</h3>' + list.map(({ p, ok, fig }) => {
-      const figs = fig ? `${oversText(fig.balls, fmt.bpo)}-${fig.maidens}-${fig.runs}-${fig.wkts}` : '0-0-0-0';
-      return `<button class="bsel" ${ok ? '' : 'disabled'} data-id="${p.id}"><span>${p.name}</span><i>${STYLE_NAMES[p.style] || ''}</i><b>${figs}</b><em>${p.bowl}</em></button>`;
+    el.innerHTML = '<h3>Choose bowler</h3>' + list.map(({ p, ok, fig, figs }) => {
+      figs ??= fig ? `${oversText(fig.balls, fmt.bpo)}-${fig.maidens}-${fig.runs}-${fig.wkts}` : '0-0-0-0';
+      return `<button class="bsel" ${ok ? '' : 'disabled'} data-id="${esc(p.id)}"><span>${esc(p.name)}</span><i>${STYLE_NAMES[p.style] || ''}</i><b>${esc(figs)}</b><em>${+p.bowl}</em></button>`;
     }).join('');
     el.classList.add('show');
     el.querySelectorAll('.bsel').forEach((b) => b.addEventListener('click', () => {
@@ -139,7 +120,7 @@ export class Hud {
 
   review(given, left, cb) {
     const el = $('review');
-    el.innerHTML = `<div class="rt">${given ? 'Given OUT' : 'NOT OUT'} — review? <small>(${left} left)</small></div><button id="rv-yes">Review (Y)</button><button id="rv-no">Accept (N)</button><div class="rbar"><i></i></div>`;
+    el.innerHTML = `<div class="rt">${given ? 'Given OUT' : 'NOT OUT'} — review? <small>(${+left} left)</small></div><button id="rv-yes">Review (Y)</button><button id="rv-no">Accept (N)</button><div class="rbar"><i></i></div>`;
     el.classList.add('show');
     let done = false;
     const finish = (yes) => { if (done) return; done = true; el.classList.remove('show'); window.removeEventListener('keydown', key); clearTimeout(tm); cb(yes); };
@@ -153,10 +134,10 @@ export class Hud {
   tracking(chk, out, given, team) {
     const el = $('tracking');
     const cls = (v, good) => (v === good ? 'red' : v === "Umpire's call" ? 'amber' : 'green');
-    el.innerHTML = `<h3>DRS — ${team} review</h3>
-      <div class="trow"><span>Pitching</span><b class="${chk.pitching === 'Outside leg' ? 'green' : 'red'}">${chk.pitching}</b></div>
-      <div class="trow"><span>Impact</span><b class="${chk.impactTxt === 'In line' ? 'red' : 'green'}">${chk.impactTxt}</b></div>
-      <div class="trow"><span>Wickets</span><b class="${cls(chk.wickets, 'Hitting')}">${chk.wickets}</b></div>
+    el.innerHTML = `<h3>DRS — ${esc(team)} review</h3>
+      <div class="trow"><span>Pitching</span><b class="${chk.pitching === 'Outside leg' ? 'green' : 'red'}">${esc(chk.pitching)}</b></div>
+      <div class="trow"><span>Impact</span><b class="${chk.impactTxt === 'In line' ? 'red' : 'green'}">${esc(chk.impactTxt)}</b></div>
+      <div class="trow"><span>Wickets</span><b class="${cls(chk.wickets, 'Hitting')}">${esc(chk.wickets)}</b></div>
       <div class="tres ${out ? 'red' : 'green'}">${out ? 'OUT' : 'NOT OUT'}${given !== out ? ' — decision overturned' : ''}</div>`;
     el.classList.add('show');
     setTimeout(() => el.classList.remove('show'), 3300);
@@ -167,6 +148,73 @@ export class Hud {
   closeOverlays() {
     for (const id of ['bowler-select', 'review', 'tracking', 'deliveries', 'meter']) $(id).classList.remove('show');
   }
+}
+
+export const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const safeColor = (c) => (/^#[0-9a-f]{6}$/i.test(c) ? c : '#1f6feb');
+
+export function scoreView(m) {
+  const inn = m.cur;
+  if (!inn) return null;
+  const bat = m.teams[inn.bat]; const bowl = m.teams[inn.bowl];
+  const bpo = m.fmt.bpo;
+  let info = `CRR ${m.runRate().toFixed(2)}`;
+  const rr = m.requiredRate();
+  if (inn.target != null) {
+    const need = inn.target - inn.runs;
+    info = inn.maxBalls ? `Need ${need} off ${inn.maxBalls - inn.balls} · RRR ${rr != null ? rr.toFixed(2) : '-'}` : `Need ${need} to win`;
+  } else if (m.format.innings === 2 && m.innings.filter((i) => !i.superOver).length > 1) {
+    const lead = m.totals(inn.bat) - m.totals(inn.bowl);
+    info = lead >= 0 ? `Lead by ${lead}` : `Trail by ${-lead}`;
+  }
+  if (inn.superOver) info = `SUPER OVER · ${info}`;
+  const tags = [];
+  if (inn.freeHit) tags.push(['fh', 'FREE HIT']);
+  if (m.isPowerplay()) tags.push(['pp', 'POWERPLAY']);
+  if (m.format.innings === 2) tags.push(['', `DAY ${Math.min(m.format.days, Math.floor(m.totalOversBowledInMatch() / m.format.oversPerDay) + 1)}`]);
+  tags.push(['', `DRS ${inn.reviews}`]);
+  const batters = [];
+  for (const [id, on] of [[inn.striker, true], [inn.nonStriker, false]]) {
+    const p = m.player(inn.bat, id); const b = inn.batters[id];
+    if (p && b) batters.push({ name: p.name, runs: b.runs, balls: b.balls, on });
+  }
+  let bowler = { text: `${bowl.short} bowling` };
+  if (inn.currentBowler) {
+    const p = m.player(inn.bowl, inn.currentBowler); const b = inn.bowlers[p.id];
+    bowler = { name: p.name, fig: `${b.wkts}-${b.runs}`, overs: oversText(b.balls, bpo) };
+  }
+  return {
+    team: bat.short, color: bat.colors[0], score: `${inn.runs}-${inn.wkts}${inn.declared ? 'd' : ''}`,
+    overs: `${oversText(inn.balls, bpo)}${inn.maxBalls ? ` / ${inn.maxBalls / bpo}` : ''} ov`,
+    info, tags, batters, bowler, over: [...(inn.overLog || [])], part: `P'ship ${inn.partnership.runs} (${inn.partnership.balls})`,
+  };
+}
+
+export function wicketView(m, w) {
+  const inn = m.cur;
+  const p = m.player(inn.bat, w.id); const b = inn.batters[w.id];
+  if (!p || !b) return null;
+  return { name: p.name, desc: w.desc, runs: b.runs, balls: b.balls, fours: b.fours, sixes: b.sixes };
+}
+
+// Allow-list sanitiser for HTML that arrives from the other player (scorecards, hints).
+const OK_TAGS = new Set(['DIV', 'SPAN', 'B', 'I', 'SMALL', 'TABLE', 'TBODY', 'THEAD', 'TR', 'TD', 'TH', 'H3', 'H4', 'P', 'EM', 'KBD', 'STRONG', 'BR']);
+export function safeHTML(html) {
+  const doc = new DOMParser().parseFromString(`<div>${String(html)}</div>`, 'text/html');
+  const walk = (el) => {
+    for (const c of [...el.children]) {
+      if (!OK_TAGS.has(c.tagName)) { c.remove(); continue; }
+      for (const a of [...c.attributes]) {
+        if (a.name === 'class' || a.name === 'colspan') continue;
+        if (a.name === 'style' && /^border-color:#[0-9a-f]{6}$/i.test(a.value.replace(/\s/g, ''))) continue;
+        c.removeAttribute(a.name);
+      }
+      walk(c);
+    }
+  };
+  const root = doc.body.firstChild;
+  walk(root);
+  return root.innerHTML;
 }
 
 export function contrast(hex) {
