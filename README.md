@@ -3,6 +3,8 @@
 An original 3D cricket game for the browser (Three.js + Vite). No downloads or assets:
 the stadium, players and sounds are all generated in code.
 
+**Play it:** https://game.meraipu.in · https://stadium-cricket-26.vercel.app · https://anmol110923.github.io/stadium-cricket-26/
+
 ## Run it
 ```bash
 npm install
@@ -35,5 +37,5 @@ Rosters were refreshed on 15 Dec 2026:
 - Ratings are game estimates, not real statistics.
 
 ## Deploy
-- **Vercel:** import the repo (framework preset *Vite*, output `dist`) or run `npx vercel --prod`.
+- **Vercel:** the repo is connected to the Vercel project `stadium-cricket-26`, so every push to `main` redeploys (custom domain `game.meraipu.in`). Manual deploy: `npx vercel --prod`.
 - **GitHub Pages:** `.github/workflows/pages.yml` builds and deploys on every push to `main`.
