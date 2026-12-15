@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Stadium Cricket 26</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <canvas id="view"></canvas>
+
+  <!-- HUD -->
+  <div id="hud" class="hidden">
+    <div id="scorebug">
+      <div class="sb-top">
+        <div id="sb-team">IND</div>
+        <div id="sb-score">0-0</div>
+        <div id="sb-overs">0.0 ov</div>
+      </div>
+      <div id="sb-info"></div>
+      <div id="sb-tags"></div>
+      <div id="sb-batters"></div>
+      <div id="sb-bowlwrap"><div id="sb-bowler"></div><div id="sb-over"></div></div>
+      <div id="sb-part"></div>
+    </div>
+    <div id="topbtns">
+      <button id="btn-auto">AUTOPLAY</button>
+      <button id="btn-menu">MENU (Esc)</button>
+    </div>
+    <div id="flash" class="flash"></div>
+    <div id="timing"></div>
+    <div id="speed"></div>
+    <div id="replay-tag">REPLAY</div>
+    <div id="meter"><div class="mz"><i class="red"></i><i class="yel"></i><i class="grn"></i><i class="yel2"></i><i class="red2"></i></div><div id="meter-needle"></div><span>RELEASE</span></div>
+    <div id="deliveries"></div>
+    <div id="bowler-select"></div>
+    <div id="review"></div>
+    <div id="tracking"></div>
+    <div id="wicket-card"></div>
+    <div id="commentary"></div>
+    <div id="hint"></div>
+    <div id="touch">
+      <div class="pad">
+        <button data-dir="-1,1">↖</button><button data-dir="0,1">↑</button><button data-dir="1,1">↗</button>
+        <button data-dir="-1,0">←</button><button data-dir="0,0">•</button><button data-dir="1,0">→</button>
+        <button data-dir="-1,-1">↙</button><button data-dir="0,-1">↓</button><button data-dir="1,-1">↘</button>
+      </div>
+      <div class="acts">
+        <button data-key="KeyJ">GROUND</button><button data-key="KeyK">LOFT</button>
+        <button data-key="KeyL">DEFEND</button><button data-key="KeyH">LEAVE</button>
+        <button data-key="KeyR">RUN</button><button data-key="Space">BOWL</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Screens -->
+  <div id="screens">
+    <section id="s-menu" class="screen">
+      <div class="brand"><h1>STADIUM <span>CRICKET</span> 26</h1><p>Every format · 30 teams · Squads updated Dec 2026</p></div>
+      <div class="menu-list">
+        <button data-go="quick">Quick Match</button>
+        <button data-go="ipl">IPL 2026 Season</button>
+        <button data-go="wc">World Cup</button>
+        <button data-go="series">Bilateral Series (Test / ODI / T20)</button>
+        <button data-go="continue" id="btn-continue" class="hidden">Continue Tournament</button>
+        <button data-go="controls">Controls</button>
+        <button data-go="settings">Settings</button>
+      </div>
+    </section>
+
+    <section id="s-setup" class="screen hidden">
+      <h2 id="setup-title">Quick Match</h2>
+      <div class="setup-grid">
+        <div>
+          <div class="tabs" id="tabs-a"><button data-g="international" class="on">International</button><button data-g="ipl">IPL 2026</button></div>
+          <h4>Your team</h4><div class="teams" id="teams-a"></div>
+        </div>
+        <div id="opp-col">
+          <div class="tabs" id="tabs-b"><button data-g="international" class="on">International</button><button data-g="ipl">IPL 2026</button></div>
+          <h4>Opponent</h4><div class="teams" id="teams-b"></div>
+        </div>
+        <div class="opts">
+          <label>Format<select id="opt-format"></select></label>
+          <label id="lbl-overs" class="hidden">Overs<input id="opt-overs" type="number" min="1" max="50" value="5" /></label>
+          <label id="lbl-matches" class="hidden">Matches<select id="opt-matches"><option>1</option><option>2</option><option selected>3</option><option>5</option></select></label>
+          <label>Play mode<select id="opt-mode">
+            <option value="both">Bat &amp; Bowl (full control)</option>
+            <option value="bat">Bat only — bowling innings auto-calculated</option>
+            <option value="bowl">Bowl only — batting innings auto-calculated</option>
+            <option value="watch">Watch (AI vs AI autoplay in 3D)</option>
+            <option value="instant">Instant result (calculate whole match)</option>
+          </select></label>
+          <label>Difficulty<select id="opt-diff"><option value="easy">Easy</option><option value="medium" selected>Medium</option><option value="hard">Hard</option></select></label>
+          <div class="row"><button class="ghost" data-go="menu">Back</button><button id="btn-setup-next">Next: Playing XI ▸</button></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="s-xi" class="screen hidden">
+      <h2>Playing XI — <span id="xi-team"></span></h2>
+      <p class="sub">Tick 11 players. Use ▲▼ to set the batting order. <span id="xi-count"></span></p>
+      <div id="xi-list"></div>
+      <div class="row"><button class="ghost" id="btn-xi-back">Back</button><button class="ghost" id="btn-xi-auto">Auto pick</button><button id="btn-xi-next">Next: Toss ▸</button></div>
+    </section>
+
+    <section id="s-toss" class="screen hidden">
+      <h2>The Toss</h2>
+      <div id="toss-body"></div>
+    </section>
+
+    <section id="s-break" class="screen hidden scroll">
+      <h2 id="break-title"></h2>
+      <p id="break-sub" class="sub"></p>
+      <div class="row" id="break-btns"></div>
+      <div id="break-card"></div>
+    </section>
+
+    <section id="s-pause" class="screen hidden">
+      <h2>Paused</h2>
+      <div class="menu-list">
+        <button id="p-resume">Resume</button>
+        <button id="p-card">Scorecard</button>
+        <button id="p-auto">Toggle Autoplay (Z)</button>
+        <button id="p-over">Simulate this over</button>
+        <button id="p-inn">Simulate rest of innings</button>
+        <button id="p-match">Simulate rest of match</button>
+        <button id="p-declare">Declare innings</button>
+        <button id="p-replay">Replay last ball (P)</button>
+        <button id="p-settings">Settings</button>
+        <button id="p-quit" class="ghost">Quit match</button>
+      </div>
+      <div id="pause-card" class="scroll-card"></div>
+    </section>
+
+    <section id="s-tour" class="screen hidden scroll">
+      <h2 id="tour-title"></h2>
+      <p id="tour-sub" class="sub"></p>
+      <div class="row" id="tour-btns"></div>
+      <div class="tour-grid"><div id="tour-table"></div><div id="tour-fix"></div></div>
+    </section>
+
+    <section id="s-controls" class="screen hidden scroll">
+      <h2>Controls</h2>
+      <div class="ctrl-grid">
+        <div><h3>Batting</h3><table>
+          <tr><td><kbd>←↑→↓</kbd> / <kbd>WASD</kbd></td><td>Shot direction (hold while playing the shot). ← is the off side for a right-hander, ↑ straight, ↓ behind the wicket. No direction = natural shot for that line.</td></tr>
+          <tr><td><kbd>J</kbd> / <kbd>Space</kbd></td><td>Ground shot (drive, cut, pull, flick, glance)</td></tr>
+          <tr><td><kbd>K</kbd> / <kbd>Shift</kbd></td><td>Lofted shot</td></tr>
+          <tr><td><kbd>L</kbd></td><td>Defensive block</td></tr>
+          <tr><td><kbd>H</kbd></td><td>Leave the ball</td></tr>
+          <tr><td><kbd>F</kbd></td><td>Charge down the track (vs spin, before release)</td></tr>
+          <tr><td><kbd>R</kbd> / <kbd>X</kbd></td><td>Run / send back (manual running, Settings)</td></tr>
+          <tr><td colspan="2">Timing: press as the ball arrives. Early sends it leg side, late sends it off side. Match the shot to the line &amp; length: cut and pull short balls, drive full ones.</td></tr>
+        </table></div>
+        <div><h3>Bowling</h3><table>
+          <tr><td><kbd>1</kbd>–<kbd>8</kbd></td><td>Delivery: pace (seam, in/outswing, yorker, bouncer, slower ball, cutters) or spin (stock, arm ball, doosra/googly, top-spinner, flipper, carrom…)</td></tr>
+          <tr><td><kbd>WASD</kbd> / arrows / mouse</td><td>Move the yellow marker (line &amp; length)</td></tr>
+          <tr><td><kbd>Space</kbd> / click</td><td>Start the run-up, then <kbd>Space</kbd> again with the needle in the green for a perfect release (red at the end = no ball)</td></tr>
+          <tr><td><kbd>O</kbd></td><td>Over / around the wicket</td></tr>
+          <tr><td><kbd>G</kbd></td><td>Field setting: auto, attack, balanced, defend</td></tr>
+        </table></div>
+        <div><h3>General</h3><table>
+          <tr><td><kbd>Z</kbd></td><td>Autoplay on/off: the AI plays for you</td></tr>
+          <tr><td><kbd>P</kbd></td><td>Replay last ball</td></tr>
+          <tr><td><kbd>Esc</kbd></td><td>Pause: scorecard, simulate over/innings/match, declare, quit</td></tr>
+          <tr><td><kbd>Y</kbd>/<kbd>N</kbd></td><td>Take / decline a DRS review</td></tr>
+        </table></div>
+      </div>
+      <div class="row"><button data-go="back">Back</button></div>
+    </section>
+
+    <section id="s-settings" class="screen hidden">
+      <h2>Settings</h2>
+      <div class="opts narrow">
+        <label>Graphics quality<select id="set-quality"><option value="high">High</option><option value="medium">Medium</option><option value="low">Low (fastest)</option></select></label>
+        <label>Difficulty<select id="set-diff"><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select></label>
+        <label class="chk"><input type="checkbox" id="set-manual" /> Manual running (R / X)</label>
+        <label class="chk"><input type="checkbox" id="set-replays" /> Auto replays for wickets and sixes</label>
+        <label class="chk"><input type="checkbox" id="set-marker" /> Show pitch marker where the ball bounces</label>
+        <label class="chk"><input type="checkbox" id="set-sound" /> Sound</label>
+        <p class="sub">Graphics quality applies to the next match.</p>
+        <div class="row"><button data-go="back">Back</button></div>
+      </div>
+    </section>
+  </div>
+
+  <div id="fps"></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
