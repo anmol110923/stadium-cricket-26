@@ -143,7 +143,7 @@ export class Hud {
     setTimeout(() => el.classList.remove('show'), 3300);
   }
 
-  replay(on) { $('replay-tag').classList.toggle('show', on); }
+  replay(on) { $('replay-tag').classList.toggle('show', on); $('btn-skip').classList.toggle('show', on); }
 
   closeOverlays() {
     for (const id of ['bowler-select', 'review', 'tracking', 'deliveries', 'meter']) $(id).classList.remove('show');

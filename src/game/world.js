@@ -18,15 +18,21 @@ function canvasTex(w, h, draw, repeat) {
 const SPONSORS = ['SKYLINE PAINTS', 'NOVA MOBILE', 'ORBIT BANK', 'BOLT ENERGY', 'PEAK TYRES', 'ZEST COLA', 'TERRA TECH', 'AURA AIRWAYS', 'CRICKFAN 26', 'RAPID PAY'];
 
 export function createWorld(canvas, { quality = 'high', night = false } = {}) {
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: quality !== 'low', powerPreference: 'high-performance' });
-  const maxPR = quality === 'high' ? 1.75 : quality === 'medium' ? 1.25 : 1;
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxPR));
+  const dpr = window.devicePixelRatio || 1;
+  const touch = matchMedia('(pointer: coarse)').matches;
+  // phones have dense screens: skip MSAA there (aliasing is hard to see) and keep the pixel count down
+  const antialias = quality === 'high' ? !(touch && dpr >= 2.5) : quality === 'medium' ? !touch && dpr < 2 : false;
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias, powerPreference: 'high-performance', stencil: false });
+  const maxPR = touch ? { high: 1.5, medium: 1.1, low: 0.85 }[quality] : { high: 1.75, medium: 1.25, low: 1 }[quality];
+  const basePR = Math.min(dpr, maxPR ?? 1);
+  let resScale = 1;
+  renderer.setPixelRatio(basePR);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = night ? 1.05 : 1.0;
   renderer.shadowMap.enabled = quality !== 'low';
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
 
   const scene = new THREE.Scene();
   scene.background = canvasTex(4, 256, (g, w, h) => {
@@ -50,7 +56,7 @@ export function createWorld(canvas, { quality = 'high', night = false } = {}) {
   scene.add(sun, sun.target);
   if (renderer.shadowMap.enabled) {
     sun.castShadow = true;
-    const s = quality === 'high' ? 2048 : 1024;
+    const s = quality === 'high' && !touch ? 2048 : 1024;
     sun.shadow.mapSize.set(s, s);
     const cam = sun.shadow.camera;
     cam.left = -22; cam.right = 22; cam.top = 22; cam.bottom = -22; cam.near = 20; cam.far = 140;
@@ -176,7 +182,17 @@ export function createWorld(canvas, { quality = 'high', night = false } = {}) {
 
   // crowd (single instanced mesh)
   const crowdCount = quality === 'low' ? 2500 : quality === 'medium' ? 6000 : 11000;
-  const crowd = new THREE.InstancedMesh(new THREE.BoxGeometry(0.5, 0.75, 0.42), new THREE.MeshLambertMaterial(), crowdCount);
+  // the crowd jumps on the GPU: a per-person phase and two uniforms, no per-frame CPU work
+  const crowdUniforms = { uTime: { value: 0 }, uExcite: { value: 0 } };
+  const crowdMat = new THREE.MeshLambertMaterial();
+  crowdMat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, crowdUniforms);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aPhase;\nuniform float uTime;\nuniform float uExcite;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed.y += max(0.0, sin(uTime * 9.0 + aPhase)) * 0.35 * uExcite;');
+  };
+  const crowd = new THREE.InstancedMesh(new THREE.BoxGeometry(0.5, 0.75, 0.42), crowdMat, crowdCount);
+  const phases = new Float32Array(crowdCount);
   const col = new THREE.Color();
   const palette = [0xf2f2f2, 0x1c4fa1, 0xf7941d, 0xffd400, 0xe63946, 0x2a9d8f, 0x6a4c93, 0x333333, 0xffffff, 0x88c0ff];
   const crowdBase = [];
@@ -188,13 +204,16 @@ export function createWorld(canvas, { quality = 'high', night = false } = {}) {
     const r = rIn + 2 + tier * 2.6 - 0.6;
     const y = 2.5 + tier * 1.45 + 0.38;
     const x = Math.cos(a) * r; const z = Math.sin(a) * r;
-    crowdBase.push({ x, y, z, a, ph: Math.random() * 6.28 });
+    crowdBase.push({ x, y, z, a });
+    phases[i] = Math.random() * 6.28;
     m4.makeRotationY(-a + Math.PI / 2);
     m4.setPosition(x, y, z);
     crowd.setMatrixAt(i, m4);
     col.setHex(palette[(Math.random() * palette.length) | 0]);
     crowd.setColorAt(i, col);
   }
+  crowd.geometry.setAttribute('aPhase', new THREE.InstancedBufferAttribute(phases, 1));
+  crowd.frustumCulled = false; // instances span the whole bowl
   scene.add(crowd);
 
   // sightscreens
@@ -250,25 +269,35 @@ export function createWorld(canvas, { quality = 'high', night = false } = {}) {
   let crowdT = 0;
   let excite = 0;
   function animateCrowd(dt) {
-    if (excite <= 0.01) return;
     crowdT += dt;
     excite = Math.max(0, excite - dt * 0.25);
-    const step = quality === 'high' ? 1 : 2;
-    for (let i = 0; i < crowdBase.length; i += step) {
-      const c = crowdBase[i];
-      const jump = Math.max(0, Math.sin(crowdT * 9 + c.ph)) * 0.35 * excite;
-      m4.makeRotationY(-c.a + Math.PI / 2);
-      m4.setPosition(c.x, c.y + jump, c.z);
-      crowd.setMatrixAt(i, m4);
-    }
-    crowd.instanceMatrix.needsUpdate = true;
+    crowdUniforms.uTime.value = crowdT % 1000;
+    crowdUniforms.uExcite.value = excite;
   }
+
+  // compile every shader now so the first boundary, replay or innings doesn't stall the frame
+  renderer.compile(scene, camera);
 
   return {
     renderer, scene, camera, sun, marker, pitchSpot, stumps: stumpsGroups, crowd,
     cheer(level = 1) { excite = Math.min(1.2, excite + level); },
     animateCrowd,
     setBallColor() {},
+    // automatic resolution scaling for slower devices (1 = full)
+    get resScale() { return resScale; },
+    setResScale(k) {
+      resScale = Math.max(0.5, Math.min(1, k));
+      renderer.setPixelRatio(basePR * resScale);
+      resize();
+    },
+    // last resort on very slow devices (only possible if the quality setting has shadows at all)
+    canShadow: quality !== 'low',
+    setShadows(on) {
+      on = on && quality !== 'low';
+      if (renderer.shadowMap.enabled === on) return;
+      renderer.shadowMap.enabled = on;
+      scene.traverse((o) => { if (o.material) [].concat(o.material).forEach((m) => { m.needsUpdate = true; }); });
+    },
     dispose() { window.removeEventListener('resize', resize); renderer.dispose(); },
   };
 }

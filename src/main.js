@@ -47,13 +47,64 @@ function ensureWorld(night) {
   world = createWorld($('view'), { quality: settings.quality, night });
   world.quality = settings.quality;
   worldNight = night;
+  const p = perfMemory();
+  if (p.scale < 1) world.setResScale(p.scale);
+  if (p.noShadows) world.setShadows(false);
+  perf.t = 0; perf.frames = 0; perf.pending = null;
+}
+
+// ------------------------------------------------------------------ smoothness: adapt resolution to the device
+// The scale a device settles on is remembered per graphics setting, so the next launch starts smooth.
+const PERF_KEY = 'sc26-perf';
+function perfMemory() {
+  const all = JSON.parse(localStorage.getItem(PERF_KEY) || '{}');
+  return all[settings.quality] || { scale: 1, noShadows: false };
+}
+function savePerf(v) {
+  const all = JSON.parse(localStorage.getItem(PERF_KEY) || '{}');
+  all[settings.quality] = v;
+  localStorage.setItem(PERF_KEY, JSON.stringify(all));
+}
+// Each step down is kept only if it really raised the frame rate. Browsers that cap frames
+// (battery saver, background tabs) are not helped by a blurrier picture, so the step is undone.
+const perf = { t: 0, frames: 0, good: 0, pending: null, stuck: false };
+const shadowsOn = () => world.renderer.shadowMap.enabled;
+function adaptQuality(dt) {
+  if (!world || document.visibilityState !== 'visible' || dt > 0.1) { perf.t = 0; perf.frames = 0; return; } // ignore pauses and tab switches
+  perf.t += dt; perf.frames++;
+  if (perf.t < 2) return;
+  const fps = perf.frames / perf.t;
+  perf.t = 0; perf.frames = 0;
+  if (perf.pending) {
+    const p = perf.pending; perf.pending = null;
+    if (fps < p.fps * 1.12 + 1) { world.setResScale(p.scale); world.setShadows(p.shadows); perf.stuck = true; return; }
+    savePerf({ scale: world.resScale, noShadows: !shadowsOn() });
+    return;
+  }
+  if (fps < 48) {
+    perf.good = 0;
+    if (perf.stuck) return;
+    const before = { fps, scale: world.resScale, shadows: shadowsOn() };
+    if (world.resScale > 0.6) world.setResScale(world.resScale - 0.15);
+    else if (fps < 40 && shadowsOn()) world.setShadows(false);
+    else return;
+    perf.pending = before;
+  } else if (fps > 57) {
+    // plenty of headroom for a while: win back some resolution
+    if (++perf.good >= 4 && world.resScale < 1) { perf.good = 0; world.setResScale(world.resScale + 0.1); savePerf({ scale: world.resScale, noShadows: !shadowsOn() }); }
+  } else perf.good = 0;
 }
 
 let last = performance.now();
-let fpsAcc = 0; let fpsN = 0;
+let fpsAcc = 0; let fpsN = 0; let frameNo = 0;
 function loop(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
+  requestAnimationFrame(loop);
+  // 120 Hz phones: draw at most ~60 frames a second (same smoothness, half the heat and battery)
+  if (now - last < 10) return;
+  const raw = (now - last) / 1000;
+  const dt = Math.min(0.05, raw);
   last = now;
+  adaptQuality(raw);
   if (game) game.update(dt);
   else if (guest) guest.update(dt);
   else if (world) {
@@ -63,16 +114,19 @@ function loop(now) {
     world.camera.fov = 40; world.camera.updateProjectionMatrix();
     world.camera.lookAt(0, 0, 0);
   }
-  if (world) world.renderer.render(world.scene, world.camera);
+  // behind menus the stadium only needs 30 frames a second
+  frameNo++;
+  if (world && !(screenOpen && frameNo % 2)) world.renderer.render(world.scene, world.camera);
   fpsAcc += dt; fpsN++;
   if (fpsAcc > 1) { $('fps').textContent = `${Math.round(fpsN / fpsAcc)} fps`; fpsAcc = 0; fpsN = 0; }
-  requestAnimationFrame(loop);
 }
 
 // ------------------------------------------------------------------ screens
+let screenOpen = true; // a menu/pause screen covers the 3D view
 function show(id) {
   document.querySelectorAll('.screen').forEach((s) => s.classList.add('hidden'));
   if (id) $(`s-${id}`).classList.remove('hidden');
+  screenOpen = !!id;
 }
 
 function goMenu() {
@@ -361,6 +415,7 @@ function pause(byOpponent = false) {
   $('p-declare').classList.toggle('hidden', !(match.format.innings === 2 && match.cur.bat === match.userSide));
   for (const id of ['p-over', 'p-inn', 'p-match']) $(id).classList.toggle('hidden', !!online);
   $('pause-card').innerHTML = '';
+  replaysLabel();
   show('pause');
   document.querySelector('#s-pause h2').textContent = byOpponent ? 'Paused by your opponent' : 'Paused';
   online?.link.send({ t: 'paused', by: byOpponent ? 'you' : 'host', card: scorecardHTML(match) });
@@ -373,6 +428,9 @@ function resume() {
 $('btn-menu').addEventListener('click', () => (guest ? guestPause() : pause()));
 $('btn-auto').addEventListener('click', () => (guest ? guest.sendKey('KeyZ', 'z') : game && game.toggleAutoplay()));
 $('btn-full').addEventListener('click', toggleFullscreen);
+$('btn-skip').addEventListener('click', () => { if (guest) guest.sendKey('Space', ' '); else game?.skipWait(); });
+const replaysLabel = () => { $('p-replays').textContent = `Auto replays: ${settings.replays ? 'On' : 'Off'}`; };
+$('p-replays').onclick = () => { settings.replays = !settings.replays; saveSettings(); replaysLabel(); };
 $('p-resume').onclick = resume;
 $('p-card').onclick = () => { $('pause-card').innerHTML = scorecardHTML(match); };
 $('p-auto').onclick = () => { resume(); game.toggleAutoplay(); };
@@ -401,6 +459,7 @@ function openSettings() {
 for (const [id, key, prop] of [['set-quality', 'quality', 'value'], ['set-diff', 'difficulty', 'value'], ['set-manual', 'manualRun', 'checked'], ['set-replays', 'replays', 'checked'], ['set-marker', 'pitchMarker', 'checked'], ['set-sound', 'sound', 'checked']]) {
   $(id).addEventListener('change', () => {
     settings[key] = $(id)[prop];
+    if (key === 'quality') savePerf({ scale: 1, noShadows: false });
     sound.enabled = settings.sound;
     if (sound.master) sound.master.gain.value = settings.sound ? 0.7 : 0;
     saveSettings();

@@ -39,7 +39,11 @@ export class GuestView {
     const cv = world.renderer.domElement;
     this.onPointer = (e) => this.pointer(e);
     this.onPointerDown = (e) => { this.lastPointer = e.pointerType; this.pointer(e); };
-    this.onClick = () => { if (this.lastPointer === 'mouse' && this.view?.st === 'aim' && this.role === 'bowl') this.sendKey('Space', ' '); };
+    this.onClick = () => {
+      const st = this.view?.st;
+      if (st === 'replay' || st === 'after') { this.sendKey('Space', ' '); return; } // skip replay / wait
+      if (this.lastPointer === 'mouse' && st === 'aim' && this.role === 'bowl') this.sendKey('Space', ' ');
+    };
     cv.addEventListener('pointermove', this.onPointer);
     cv.addEventListener('pointerdown', this.onPointerDown);
     cv.addEventListener('click', this.onClick);

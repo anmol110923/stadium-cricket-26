@@ -84,7 +84,11 @@ export class Game {
     this.onPointer = (e) => this.pointer(e);
     // click to bowl with a mouse; on touch screens dragging aims and the BOWL button runs in
     this.onPointerDown = (e) => { this.lastPointer = e.pointerType; this.pointer(e); };
-    this.onClick = (e) => { if (this.lastPointer === 'mouse' && this.state === 'aim' && this.userBowling() && e.target === this.w.renderer.domElement) this.startRunup(); };
+    this.onClick = (e) => {
+      if (e.target !== this.w.renderer.domElement || this.paused) return;
+      if (this.skipWait()) return; // tap/click skips a replay or the pause after a ball
+      if (this.lastPointer === 'mouse' && this.state === 'aim' && this.userBowling()) this.startRunup();
+    };
     world.renderer.domElement.addEventListener('pointermove', this.onPointer);
     world.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
     world.renderer.domElement.addEventListener('click', this.onClick);
@@ -191,7 +195,8 @@ export class Game {
     });
     const bk = kit(this.m.teams[inn.bat]);
     const fk = kit(this.m.teams[inn.bowl]);
-    const shadows = this.set.quality !== 'low';
+    // shadows: everyone on high; on medium only the figures the camera sees up close
+    const q = this.set.quality;
     this.batFigs = {};
     for (const id of [inn.striker, inn.nonStriker]) {
       const h = new Humanoid({ ...bk, helmet: true, pads: true, bat: true, gloves: true, capColor: whites ? '#13294b' : bk.capColor });
@@ -207,7 +212,8 @@ export class Game {
     this.keeperFig = this.fielders.find((x) => x.player.keeper) || this.fielders[0];
     this.umpires = [new Humanoid({ umpire: true }), new Humanoid({ umpire: true })];
     this.umpires.forEach((h) => this.addFig(h, 'ump'));
-    for (const fg of this.figs) fg.h.setShadow(shadows);
+    for (const fg of this.figs) fg.h.setShadow(q === 'high' || (q === 'medium' && (fg.kind === 'bat' || fg.player?.keeper)));
+    this.w.renderer.compile(this.scene, this.cam); // avoid a shader-compile stall on the first ball
     if (this.net) this.net.event('figs', [this.figs.map((fg) => fg.h.opts)]);
   }
 
@@ -280,7 +286,7 @@ export class Game {
       this.hudOf(this.bowlCtl()).deliveries(this.dels, this.deliveryIdx);
     } else {
       this.state = 'aiAim';
-      this.timer = this.autoplay && this.set.playMode === 'watch' ? 0.5 : 0.8;
+      this.timer = this.autoplay && this.set.playMode === 'watch' ? 0.45 : 0.6;
       this.w.marker.visible = false;
       this.hud.deliveries(null);
       this.aiChooseDelivery();
@@ -374,6 +380,7 @@ export class Game {
         f.h.root.position.set(this.bodyX, 0, PITCH_HALF + (this.spin ? 7 : 16));
         f.h.root.rotation.y = Math.PI;
         f.h.apply('idle', 0);
+        if (this.set.quality === 'medium' && this.bowlerFig !== f) { this.bowlerFig?.h.setShadow(this.bowlerFig.player.keeper); f.h.setShadow(true); }
         this.bowlerFig = f;
       } else if (f === this.keeperFig) {
         f.role = 'keeper';
@@ -516,6 +523,7 @@ export class Game {
     this.del.difficulty = clamp(Math.abs(swingAcc) / 6 + Math.abs(turn) / 3.2 + corridor + (kmh > 142 ? 0.15 : 0) + (this.del.len < 1.4 ? 0.3 : 0) + (this.spin ? 0 : 0) - (this.del.xRel > 0.7 || this.del.xRel < -0.45 ? 0.3 : 0), 0, 1);
     this.ballT = 0;
     this.state = 'flight';
+    this.releaseFrame = this.replayFrames.length;
     if (noBall) { this.hud.flash('NO BALL', 'warn', 1.2); this.snd.tone(420, 0.25, 0.2, 'square'); }
     else if (accText) this.hud.timing(accText);
     this.hud.speed(kmh, d.name);
@@ -1069,9 +1077,12 @@ export class Game {
       this.snd.cheer(1, 3.5); this.cheer(1);
       this.sFig.apply('raiseBat', 0);
     }
-    this.lastReplay = this.replayFrames.length > 20 ? this.replayFrames : this.lastReplay;
+    if (this.replayFrames.length > 20) {
+      // replays start just before the ball is released (the run-up is skipped)
+      this.lastReplay = this.replayFrames.slice(Math.max(0, (this.releaseFrame ?? 0) - 24));
+    }
     this.state = 'after';
-    this.timer = ev.wicket ? 2.2 : o.boundary ? 1.9 : 1.2;
+    this.timer = ev.wicket ? 1.8 : o.boundary ? 1.5 : 0.9;
     if (this.set.playMode === 'watch' || this.autoplay) this.timer *= 0.75;
     this.pendingEv = ev;
     if (this.set.replays && (ev.wicket || o.boundary === 6) && this.lastReplay) {
@@ -1222,10 +1233,11 @@ export class Game {
   // extra (remote only): { d: [x, y] shot direction, bt: ball time the opponent saw when pressing }
   input(c, key, who, extra = {}) {
     if (this.paused) return;
+    if (c === 'Escape' && this.state === 'replay') { this.endReplay(); return; }
     if (c === 'Escape') { if (who === 'local') this.cb.onPause(); else this.cb.onRemotePause?.(); return; }
     if (c === 'KeyZ') { if (who === 'local') this.toggleAutoplay(); else this.toggleRemoteAutoplay(); return; }
     if (c === 'KeyP' && ['after', 'aim', 'aiAim', 'select'].includes(this.state) && this.lastReplay) { this.startReplay(true); return; }
-    if (this.state === 'replay' && (c === 'Space' || c === 'Enter')) { this.endReplay(); return; }
+    if ((c === 'Space' || c === 'Enter') && this.skipWait()) return;
     const hud = this.hudOf(who);
 
     if (this.bowlCtl() === who) {
@@ -1344,9 +1356,16 @@ export class Game {
     this.timer = rs.manual ? rs.prevTimer : 0.3;
   }
 
+  // Skip a replay, or the short pause after a ball. Returns true if something was skipped.
+  skipWait() {
+    if (this.state === 'replay') { this.endReplay(); return true; }
+    if (this.state === 'after' && this.timer > 0.05) { this.replayAfter = false; this.timer = 0.05; return true; }
+    return false;
+  }
+
   updateReplay(dt) {
     const rs = this.replayState;
-    rs.i += dt * 60 * 0.5;
+    rs.i += dt * 60 * 0.6;
     const i = Math.floor(rs.i);
     if (i >= rs.frames.length) { this.endReplay(); return; }
     const f = rs.frames[i];

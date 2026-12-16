@@ -169,6 +169,8 @@ canvas#view { touch-action: none; height: 100dvh; }
 #net-status { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); background: #08111fdd; border: 1px solid #ffffff30; padding: 4px 12px; border-radius: 20px; font-size: 12px; z-index: 5; pointer-events: none; }
 #net-status.bad { background: #6d0b12dd; }
 @media (pointer: coarse) {
+  .screen { backdrop-filter: none; background: linear-gradient(180deg, #050b16dd, #050b16f2); }
+  #s-menu { background: linear-gradient(90deg, #050b16f2 0%, #050b16aa 55%, #050b1622 100%); }
   .touch-only { display: inline; }
   .kb-only { display: none; }
   #touch { display: block; position: absolute; inset: 0; pointer-events: none; }
@@ -242,3 +244,7 @@ button.act:disabled { opacity: .4; cursor: not-allowed; }
 .code { font-size: 44px; font-weight: 900; letter-spacing: 10px; color: #ffc93c; text-align: center; font-family: ui-monospace, monospace; }
 .warn { color: #ffb347 !important; }
 @media (max-width: 640px) { .online-grid { grid-template-columns: 1fr; width: 100%; } }
+
+#btn-skip { position: absolute; right: calc(16px + env(safe-area-inset-right)); bottom: 70px; display: none; background: #ffc93c; color: #111; border: 0; border-radius: 22px; padding: 10px 18px; font-weight: 900; font-size: 14px; box-shadow: 0 4px 16px #0008; z-index: 4; }
+#btn-skip.show { display: block; }
+@media (pointer: coarse) { #btn-skip { bottom: auto; top: 64px; } }
